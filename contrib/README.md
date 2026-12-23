@@ -30,10 +30,13 @@ The primary steering config is
 `steering/configurations/steering_par_fsp.json`. It currently
 matches the 1000 Hz, 20% duty profile. See that directory's README for details.
 
-Run the standard calibration manifest with:
+Calibrate gain and delay for the 1000 Hz, 20% duty beam with:
 
 ```sh
 sudo chrt -f 80 taskset -c 2 python3 \
   contrib/calibration-scripts/tools/run_calibration_suite.py \
-  contrib/calibration-scripts/configurations/conf_gain_delay_par_xy.json
+  contrib/steering/configurations/support/calibrate_1000hz_20pct.json
 ```
+
+For the 100 Hz, 80% duty beam use `calibrate_100hz_80pct.json` from the same
+folder. Each writes its results into the matching run profile.

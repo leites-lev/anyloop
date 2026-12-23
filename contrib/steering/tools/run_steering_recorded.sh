@@ -130,6 +130,10 @@ RECORD="data/steering_runs/${SAFE_SESSION}/${STAMP}_beam-${SAFE_BEAM}_config-${P
 mkdir -p "$RECORD"
 LOG="$RECORD/console.log"
 cp "$CONFIG" "$RECORD/config_used.json"
+# The config leaves out which DAC, card and camera were used, so keep those too.
+for f in dac.json pcie.json camera.json; do
+	if [ -f "$f" ]; then cp "$f" "$RECORD/"; fi
+done
 git diff --no-ext-diff -- "$CONFIG" devices/fsp.c \
 	devices/fsp.h devices/udp_sink.c devices/udp_sink.h \
 	contrib/steering/tools/run_steering_recorded.sh > "$RECORD/changes.patch" || true

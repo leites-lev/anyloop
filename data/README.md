@@ -30,13 +30,13 @@ the repository root.
 
 The active configs remain under `contrib/` because scripts refer to them there:
 
-- `contrib/steering_par_fsp.json` — primary live config; currently an exact
+- `contrib/steering/configurations/steering_par_fsp.json` — primary live config; currently an exact
   copy of the canonical 1000 Hz, 20% profile.
-- `contrib/pulsed_steering/run_1hz_20pct.json` — 1 Hz, 20% duty run config.
-- `contrib/pulsed_steering/run_100hz_80pct.json` — 100 Hz, 80% duty run config.
-- `contrib/pulsed_steering/run_1000hz_20pct.json` — 1000 Hz, 20% duty run config.
-- `contrib/attenuation_par_fsp.json` — long attenuation/reference test.
-- `contrib/conf_bode_par_{x,y}.json` and `_small` variants — plant calibration.
+- `contrib/steering/configurations/run_1hz_20pct.json` — 1 Hz, 20% duty run config.
+- `contrib/steering/configurations/run_100hz_80pct.json` — 100 Hz, 80% duty run config.
+- `contrib/steering/configurations/run_1000hz_20pct.json` — 1000 Hz, 20% duty run config.
+- `contrib/steering/configurations/support/attenuation_par_fsp.json` — long attenuation/reference test.
+- `contrib/calibration-scripts/configurations/conf_bode_par_{x,y}.json` and `_small` variants — plant calibration.
 
 Historical explanatory comments inside these JSON files are not measurements
 of the current setup. The archived `config_used.json` inside a run directory is the

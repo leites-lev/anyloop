@@ -1,3 +1,8 @@
+# Bench notes
+
+Working notes from past sessions. Each describes the bench on its date, so
+check it against the current configs before relying on a number.
+
 - [DAQC2 UART-to-analog project](daqc2-uart-dac-project.md) — EFM8 reflash plan, protocol, flashing route, PC sender benchmarks
 - [OptiPlex sushi serial quirks](optiplex-sushi-serial-port-quirks.md) — ttyS0 IRQ permanently dead, direct-register access is the fast path; SB disabled
 - [Parallel card + DAC81404 plan](parallel-card-dac81404-plan.md) — PEX1P2/AX99100 → BP-DAC81404EVM: **WORKING 2026-07-29, DAC outputs voltage**; as-built wiring, LDAC/CLR/RST on 10k pull-ups, restrap option dropped

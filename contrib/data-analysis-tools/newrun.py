@@ -28,8 +28,8 @@ import shutil
 import subprocess
 import sys
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__)))))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
 RUNS = os.path.join(REPO, "runs")
 
 # Keys whose values are paths anyloop WRITES. wiener_file is deliberately
@@ -124,6 +124,10 @@ def main():
     with open(resolved, "w") as f:
         json.dump(cfg, f, indent=1)
     shutil.copy2(cfg_path, os.path.join(run_dir, "config.original.json"))
+    # The config leaves out which DAC, card and camera were used: keep those too
+    for name in ("dac.json", "pcie.json", "camera.json"):
+        if os.path.isfile(os.path.join(REPO, name)):
+            shutil.copy2(os.path.join(REPO, name), run_dir)
 
     cmd = (["sudo", "chrt", "-f", args.prio, "taskset", "-c", args.cpu,
             os.path.join(REPO, "build", "anyloop"), "-p", resolved]

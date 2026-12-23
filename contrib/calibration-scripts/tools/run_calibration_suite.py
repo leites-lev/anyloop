@@ -443,6 +443,41 @@ def update_shared_plant(path, source_fs, x_gain, y_gain, x_delay, y_delay):
     print(f"[calibration] propagated shared plant values to {path}", flush=True)
 
 
+def hardware_summary():
+    """Lines saying which DAC, PCIe card and camera this bench has.
+
+    The run configs leave these out: choose_dac.sh, choose_pcie.sh and
+    choose_camera.sh save them, and the drivers read them from there.
+    """
+    def setting(filename, key):
+        try:
+            value = json.loads((ROOT / filename).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return "not saved on this bench (see the run configs)"
+        return str(value.get(key, "none"))
+
+    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
+                            capture_output=True, text=True).stdout.strip()
+    return [
+        f"Camera: {setting('camera.json', 'camera_name')}",
+        f"Camera serial number: {setting('camera.json', 'camera_serial')}",
+        f"PCIe card: {setting('pcie.json', 'pci')}",
+        f"DAC board: {setting('dac.json', 'board')}",
+        f"DAC reference: {setting('dac.json', 'reference')}",
+        f"Calibration started: {time.strftime('%Y-%m-%d %H:%M')}",
+        f"Anyloop commit: {commit or 'unknown'}",
+    ]
+
+
+def write_hardware_page(path, lines):
+    from matplotlib.figure import Figure
+    page = Figure(figsize=(8.5, 11))
+    page.text(0.1, 0.9, "Calibration hardware", fontsize=18)
+    page.text(0.1, 0.87, "\n".join(lines), fontsize=12, va="top",
+              linespacing=1.8)
+    page.savefig(path, format="pdf")
+
+
 def main():
     (ROOT / "data" / "calibration" / "run_staging").mkdir(
         parents=True, exist_ok=True)
@@ -503,6 +538,12 @@ def main():
     for path in [park_config, roi_script, roi_reference, *roi_configs]:
         if not path.is_file():
             raise SystemExit(f"ROI refresh input not found: {path}")
+    hardware = hardware_summary()
+    print("[hardware] " + "\n[hardware] ".join(hardware), flush=True)
+    hardware_pdf = ROOT / "data/calibration/run_staging/hardware.pdf"
+    if not opts.dry_run:
+        write_hardware_page(hardware_pdf, hardware)    # first page of the report
+
     park_command = [str(anyloop), *anyloop_args, str(park_config)]
     roi_command = [
         sys.executable, str(roi_script),
@@ -745,7 +786,8 @@ def main():
     temporary = Path(temporary_name)
     temporary.unlink()
     try:
-        subprocess.run([pdfunite, *(str(pdf) for pdf in inputs), str(temporary)],
+        subprocess.run([pdfunite, str(hardware_pdf), *(str(pdf) for pdf in inputs),
+                        str(temporary)],
                        cwd=ROOT, check=True)
         os.replace(temporary, output)
     finally:

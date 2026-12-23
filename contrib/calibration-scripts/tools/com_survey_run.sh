@@ -29,6 +29,10 @@ STAMP=$(date +%Y-%m-%dT%H-%M-%S)
 RECORD="data/calibration/runs/${STAMP}_com_tracker_survey"
 OUT="$STAGING/com_survey.aylp"
 mkdir -p "$STAGING" "$RECORD"
+# The config leaves out which DAC, card and camera were used, so keep those too.
+for f in dac.json pcie.json camera.json; do
+	if [ -f "$f" ]; then cp "$f" "$RECORD/"; fi
+done
 
 echo "=== 1/3  centring the ROI on the beam (settle ${SETTLE}s) ==="
 # --write edits start_x/start_y into every config with an asi_source, not just

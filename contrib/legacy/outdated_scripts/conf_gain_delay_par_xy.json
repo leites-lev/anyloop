@@ -3,7 +3,7 @@
 		"purpose": "Probe and centre the 64x64 ROI, run an open-loop COM/camera survey, apply its measured camera and tracker settings, then run the current parport gain and PRBS delay calibrations for both axes and concatenate their reports into one PDF.",
 		"why_a_suite": "gain_test and prbs_test each own the command vector and terminate Anyloop with AYLP_DONE, so putting four test devices in one pipeline would be invalid. contrib/calibration-scripts/tools/run_calibration_suite.py runs these four proven pipelines sequentially instead.",
 		"safety": "The fit_com-only survey measures the settled camera rate from every capture, so the 80x80 ROI cannot silently reuse the old 64x64/2310 Hz rate. Illumination uses exposure first up to the measured no-rate-loss ceiling, then gain. If camera settings change, the suite repeats the survey before any mirror drive; clipping, saturation, or >25% fit rejection aborts. Each calibration parks the unused axis, drives about 0 V in the fixed +-5 V DAC range, and resets the DAC at initialization.",
-		"run": "sudo chrt -f 80 taskset -c 2 python3 contrib/calibration-scripts/tools/run_calibration_suite.py contrib/calibration-scripts/configurations/conf_gain_delay_par_xy.json",
+		"retired": "Replaced by calibrate_1000hz_20pct.json or calibrate_100hz_80pct.json in contrib/steering/configurations/support. run_calibration_suite.py refuses this file because com_survey has no pwm_hz or pwm_duty.",
 		"result": "fsm_gain_delay_xy.pdf contains, in order, x gain, x delay, y gain, and y delay. The individual PDFs and .dat/.traces.dat evidence remain beside it."
 	},
 	"anyloop": "build/anyloop",
