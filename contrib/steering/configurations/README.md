@@ -13,6 +13,7 @@ configuration. For now it is kept identical to
 
 - `run_1000hz_20pct.json` — 1000 Hz beam, 20% optical duty
 - `run_100hz_80pct.json` — 100 Hz beam, 80% optical duty
+- `run_dc.json` — continuous (DC) beam, 200 us exposure
 - `run_1hz_20pct.json` — 1 Hz beam, 20% optical duty
 
 Each carries its runbook as the first four top-level keys, in the order they
@@ -25,9 +26,9 @@ each step does — and what to check before closing the loop — is in
 
 Everything a profile depends on but is not launched directly:
 
-- `calibrate_1000hz_20pct.json`, `calibrate_100hz_80pct.json` — calibration
-  manifests, run through
-  `contrib/calibration-scripts/tools/run_calibration_suite.py`
+- `calibrate_1000hz_20pct.json`, `calibrate_100hz_80pct.json`,
+  `calibrate_1hz_20pct.json`, `calibrate_dc.json` — calibration manifests, run with
+  `bash calibrate.sh`
 - `calibrate_*_gain_{x,y}.json` — per-axis DC gain runs. They carry
   `write_config`, so a passing fit installs `K` into the run profile itself
 - `calibrate_*_{x,y}.json` — per-axis PRBS delay runs

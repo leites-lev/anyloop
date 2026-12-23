@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Run an Anyloop calibration-suite manifest and combine its PDF reports."""
+"""Run an Anyloop calibration-suite manifest and combine its PDF reports.
+
+`bash calibrate.sh` at the top of the repo is the easy way to start this.
+
+THIS MOVES THE MIRROR. However the suite ends -- finished, failed, or stopped --
+it parks the mirror at 0 V, because the DAC otherwise holds its last voltage.
+Nothing is saved to a steering profile until every measurement has passed.
+"""
 
 import argparse
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,8 +21,113 @@ import time
 import re
 import statistics
 
+sys.dont_write_bytecode = True    # these run as root; leave no root-owned cache
+import host    # noqa: E402
 
-ROOT = Path(__file__).resolve().parents[3]
+
+ROOT = host.ROOT
+TRACKERS = ("anyloop:center_of_mass", "anyloop:fit_com")
+# Camera settings that change how old a frame is when the mirror moves.
+CAMERA_TIMING = ("width", "height", "exposure", "bandwidth", "high_speed")
+
+
+class Stopped(SystemExit):
+    """The person running the calibration asked it to stop."""
+
+
+class Runner:
+    """Runs the suite's commands so that they can always be stopped."""
+
+    def __init__(self, stop_file=None, progress=False):
+        self.stop_file, self.progress = stop_file, progress
+        self.stopping = False
+        self.drove = False    # has anything written to the DAC yet?
+
+    def catch_signals(self):
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, lambda *_: setattr(self, "stopping", True))
+
+    def step(self, percent, message):
+        print(f"@@ {percent} {message}" if self.progress else f"== {message}",
+              flush=True)
+
+    def check(self):
+        if self.stop_file and self.stop_file.exists():
+            self.stopping = True
+        if self.stopping:
+            raise Stopped("Calibration stopped. Nothing was saved.")
+
+    def run(self, command, check=True, **options):
+        self.check()
+        # Its own process group, so that a stop reaches everything it started
+        # (find_roi.py runs anyloop too) and nothing else.
+        process = subprocess.Popen(command, cwd=ROOT, start_new_session=True,
+                                   **options)
+        try:
+            while True:
+                try:
+                    process.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    self.check()
+        except BaseException:
+            for number, seconds in ((signal.SIGINT, 10), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(process.pid, number)
+                    process.wait(timeout=seconds)
+                    break
+                except ProcessLookupError:
+                    process.wait()
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            raise
+        if check and process.returncode:
+            raise SystemExit(f"this step failed (code {process.returncode}): "
+                             f"{' '.join(map(str, command))}")
+        return process.returncode
+
+    def anyloop(self, command, **options):
+        """Run anyloop on the config at the end of the command."""
+        config = host.write_temporary(
+            json.loads(Path(command[-1]).read_text(encoding="utf-8")))
+        try:
+            return self.run([*command[:-1], str(config)], **options)
+        finally:
+            config.unlink(missing_ok=True)
+
+    def park_at_end(self, command):
+        """Return the mirror to 0 V. Not interruptible."""
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, signal.SIG_IGN)
+        config = host.write_temporary(
+            json.loads(Path(command[-1]).read_text(encoding="utf-8")))
+        try:
+            done = subprocess.run([*command[:-1], str(config)], cwd=ROOT,
+                                  start_new_session=True, timeout=30)
+            parked = done.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            parked = False
+        finally:
+            config.unlink(missing_ok=True)
+        if parked:
+            print("[park] the mirror is parked at 0 V", flush=True)
+        else:
+            print("WARNING: the mirror could NOT be parked. The DAC may still "
+                  "be holding its last voltage. Turn off its power.", flush=True)
+
+
+def write_config(path, config, tag):
+    """Replace a config in one step, keeping its owner and permissions."""
+    old = path.stat()
+    temporary = path.with_name(f".{path.name}.{tag}.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(config, stream, indent="\t", ensure_ascii=False)
+        stream.write("\n")
+    os.chmod(temporary, old.st_mode & 0o777)
+    if os.geteuid() == 0:
+        os.chown(temporary, old.st_uid, old.st_gid)
+    os.replace(temporary, path)
 
 
 def root_path(value):
@@ -130,29 +243,61 @@ def load_manifest(path):
     return manifest
 
 
-def apply_survey(result_path, target_paths, max_rejected_fraction=0.25):
-    with result_path.open(encoding="utf-8") as stream:
-        result = json.load(stream)
-    recommendation = result.get("recommendation")
-    if recommendation == "none":
-        raise SystemExit(
-            "COM survey recommends neither tracker; refusing to drive the sweep")
-    if recommendation != "fit_com":
-        raise SystemExit(f"invalid COM survey recommendation: {recommendation!r}")
+def tracker_device(config):
+    matches = [device for device in config.get("pipeline", [])
+               if device.get("uri") in TRACKERS]
+    if len(matches) != 1:
+        raise SystemExit("configuration needs exactly one tracker "
+                         f"(center_of_mass or fit_com), found {len(matches)}")
+    return matches[0]
 
+
+def tracker_of(paths):
+    """The one tracker that all these configs use."""
+    kinds = {tracker_device(json.loads(path.read_text(encoding="utf-8")))["uri"]
+             for path in paths}
+    if len(kinds) != 1:
+        raise SystemExit("the calibration configs do not all use the same tracker")
+    return kinds.pop()
+
+
+def survey_problem(result, tracker, max_rejected_fraction):
+    """Why this survey does not allow a drive test, or None if it does.
+
+    The survey program judges the beam with fit_com. Its verdict on fit_com
+    itself only matters to a profile that uses fit_com. What center_of_mass
+    needs is the beam inside the frame, not saturated, and present in enough
+    of the frames.
+    """
     if result.get("beam_clipped") is not False:
-        raise SystemExit(
-            "COM survey did not validate beam clearance inside the ROI; "
-            "refusing to drive the sweep")
+        return "the beam reaches the edge of the camera frame"
+    saturated = result.get("saturation_fraction")
+    if not isinstance(saturated, (int, float)) or saturated > 1e-3:
+        return ("the beam is too bright and saturates the camera even at the lowest "
+                "gain it could use. Reduce the light, or the exposure in the profile")
     rejected = result.get("fit_rejected_fraction")
     if not isinstance(rejected, (int, float)) or rejected > max_rejected_fraction:
-        raise SystemExit(
-            f"COM survey {recommendation} rejected {rejected!r} of frames "
-            f"(limit {max_rejected_fraction}); refusing to drive the sweep")
+        return (f"no usable beam in {rejected!r} of the frames "
+                f"(limit {max_rejected_fraction})")
+    if tracker == "anyloop:fit_com" and result.get("recommendation") != "fit_com":
+        return "fit_com does not track this beam reliably"
+    return None
 
-    suggested = result.get(recommendation)
+
+def apply_survey(result_path, target_paths, max_rejected_fraction=0.25):
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    tracker = tracker_of(target_paths)
+    problem = survey_problem(result, tracker, max_rejected_fraction)
+    if problem:
+        raise SystemExit(f"Beam check failed: {problem}. Apart from parking at "
+                         "0 V, the mirror was not driven.")
+    if tracker == "anyloop:center_of_mass":
+        print("[COM survey] beam is good for center_of_mass, which sets its own "
+              "threshold and window when it starts", flush=True)
+        return
+    suggested = result.get("fit_com")
     if not isinstance(suggested, dict):
-        raise SystemExit(f"COM survey omitted {recommendation} parameters")
+        raise SystemExit("COM survey omitted fit_com parameters")
     # Preserve estimator choice and compute policy. Acceptance, PWM and
     # reacquisition gates are measured by the survey and intentionally apply.
     preserve = {
@@ -160,15 +305,8 @@ def apply_survey(result_path, target_paths, max_rejected_fraction=0.25):
         "fit_slope", "robust_k", "robust_iter", "row_time",
     }
     for path in target_paths:
-        with path.open(encoding="utf-8") as stream:
-            config = json.load(stream)
-        matches = [device for device in config.get("pipeline", [])
-                   if device.get("uri") == "anyloop:fit_com"]
-        if len(matches) != 1:
-            raise SystemExit(
-                f"{path} needs exactly one fit_com device, "
-                f"found {len(matches)}")
-        device = matches[0]
+        config = json.loads(path.read_text(encoding="utf-8"))
+        device = tracker_device(config)
         old_params = device.get("params", {})
         new_params = {key: value for key, value in old_params.items()
                       if key.startswith("_")}
@@ -176,14 +314,9 @@ def apply_survey(result_path, target_paths, max_rejected_fraction=0.25):
         for key in preserve:
             if key in old_params:
                 new_params[key] = old_params[key]
-        device["uri"] = "anyloop:fit_com"
         device["params"] = new_params
-        temporary = path.with_name(f".{path.name}.com-survey.tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(config, stream, indent="\t")
-            stream.write("\n")
-        os.replace(temporary, path)
-        print(f"[COM survey] applied {recommendation} to {path}", flush=True)
+        write_config(path, config, "com-survey")
+        print(f"[COM survey] applied fit_com to {path}", flush=True)
 
 
 def camera_device(config):
@@ -207,22 +340,52 @@ def read_camera_settings(path):
 
 
 def measured_camera_fs(log_path, fallback):
-    """Use the settled ASI camera rate, not an ROI-specific stale constant."""
+    """The settled camera rate from a capture log, or the manifest's reference.
+
+    asi_source reports its rate every 2000 frames, so a short capture has none.
+    That only affects the survey's own jitter figures: the rate saved to the
+    steering profiles is measured by the delay tests.
+    """
     text = log_path.read_text(encoding="utf-8", errors="replace")
     rates = [float(value) for value in
              re.findall(r"camera ([0-9]+(?:\.[0-9]+)?) Hz", text)]
     if len(rates) < 3:
-        raise SystemExit(
-            f"cannot measure a settled camera rate from {log_path}")
-    # asi_source's first report includes camera startup. The median of the
-    # remainder rejects occasional host-side stalls without hiding a new ROI
-    # rate. This measured value is passed to the COM analysis; changing ROI
-    # therefore cannot silently retain the old 64x64 rate.
-    settled = rates[1:]
-    measured = statistics.median(settled)
-    print(f"[COM survey] measured camera rate {measured:g} Hz "
-          f"(manifest reference {fallback:g} Hz)", flush=True)
+        return fallback
+    # The first report includes camera startup; the median of the rest rejects
+    # occasional host-side stalls.
+    measured = statistics.median(rates[1:])
+    print(f"[COM survey] measured camera rate {measured:g} Hz", flush=True)
     return measured
+
+
+def match_operating_point(run_path, target_paths):
+    """Calibrate with the exact camera and tracker settings steering will use."""
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    camera = camera_device(run).get("params", {})
+    for path in target_paths:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        before = json.dumps(config)
+        params = camera_device(config).setdefault("params", {})
+        for key in (*CAMERA_TIMING, "gain", "start_x", "start_y"):
+            if key in camera:
+                params[key] = camera[key]
+        if any(device.get("uri") in TRACKERS for device in config["pipeline"]):
+            source, target = tracker_device(run), tracker_device(config)
+            target["uri"] = source["uri"]
+            copy_settings(source, target)
+        if json.dumps(config) != before:
+            write_config(path, config, "operating-point")
+            print(f"[operating point] {path.name} now matches {run_path.name}",
+                  flush=True)
+
+
+def copy_settings(source, target):
+    """Give target the settings of source, but keep its own comments."""
+    params = {key: value for key, value in target.get("params", {}).items()
+              if key.startswith("_")}
+    params.update({key: value for key, value in source.get("params", {}).items()
+                   if not key.startswith("_")})
+    target["params"] = params
 
 
 def apply_camera(result_path, target_paths, lock_exposure=False):
@@ -244,30 +407,33 @@ def apply_camera(result_path, target_paths, lock_exposure=False):
         if old == new:
             continue
         params["exposure"], params["gain"] = new
-        temporary = path.with_name(f".{path.name}.com-camera.tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(config, stream, indent="\t")
-            stream.write("\n")
-        os.replace(temporary, path)
+        write_config(path, config, "com-camera")
         print(f"[COM survey] camera {old} -> {new} in {path}", flush=True)
         changed = True
     return changed
 
 
-def prbs_variant(config_path, pdf_path, amplitude):
-    """Write one temporary amplitude variant of a PRBS configuration."""
-    with config_path.open(encoding="utf-8") as stream:
-        config = json.load(stream)
-    matches = [device for device in config.get("pipeline", [])
-               if device.get("uri") == "anyloop:prbs_test"]
-    if len(matches) != 1:
-        raise SystemExit(
-            f"{config_path} needs exactly one prbs_test device, "
-            f"found {len(matches)}")
-    params = matches[0].setdefault("params", {})
-    params["amplitude"] = amplitude
-    params["output_file"] = str(pdf_path)
-    fd, name = tempfile.mkstemp(prefix=".prbs-", suffix=".json", dir=ROOT)
+def test_variant(config_path, pdf_path, amplitude=None):
+    """One drive test as a temporary config. The caller deletes it."""
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    for device in config.get("pipeline", []):
+        # A gain test can write its result straight into a profile. The suite
+        # saves everything together at the end, or nothing.
+        if device.get("uri") == "anyloop:gain_test":
+            device.get("params", {}).pop("write_config", None)
+        # The beams share test configs, so name each report after its own beam.
+        if device.get("uri") in ("anyloop:gain_test", "anyloop:prbs_test"):
+            device.setdefault("params", {})["output_file"] = str(pdf_path)
+    if amplitude is not None:
+        matches = [device for device in config.get("pipeline", [])
+                   if device.get("uri") == "anyloop:prbs_test"]
+        if len(matches) != 1:
+            raise SystemExit(
+                f"{config_path} needs exactly one prbs_test device, "
+                f"found {len(matches)}")
+        params = matches[0].setdefault("params", {})
+        params["amplitude"] = amplitude
+    fd, name = tempfile.mkstemp(prefix=".test-", suffix=".json", dir=host.STAGING)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         json.dump(config, stream, indent="\t")
         stream.write("\n")
@@ -289,11 +455,19 @@ def read_prbs_delay(pdf_path):
         re.MULTILINE)
     if not match:
         raise SystemExit(f"{dat_path.name} has no recommended delay")
-    return float(match.group(1))
+    rate = re.search(r"^# fs_measured ([0-9.]+) ", text, re.MULTILINE)
+    if not rate or float(rate.group(1)) <= 0:
+        raise SystemExit(f"{dat_path.name} has no measured loop rate")
+    return float(match.group(1)), float(rate.group(1))
 
 
 def read_gain(pdf_path):
-    """Read the validated local gain used by the closed-loop controller."""
+    """Read the validated local gain, WITH ITS SIGN.
+
+    A negative gain is a normal result: which way the beam moves for a positive
+    voltage depends on how the camera, mirror and DAC are mounted and wired.
+    set_directions() turns the sign into the DAC scale that steering needs.
+    """
     dat_path = pdf_path.with_suffix(".dat")
     if not dat_path.is_file():
         raise SystemExit(f"gain run did not create {dat_path}")
@@ -315,17 +489,18 @@ def read_gain(pdf_path):
             "install a full-range average into the controller")
     gain, error = map(float, small.groups()[:2])
     levels = int(small.group(3))
-    if full_gain <= 0.0 or gain <= 0.0:
-        raise SystemExit(f"{dat_path.name} measured non-positive gain {gain:g}")
+    if gain == 0.0 or full_gain * gain <= 0.0:
+        raise SystemExit(f"{dat_path.name} cannot tell which way the mirror moves "
+                         f"(gains {gain:g} and {full_gain:g})")
     if r2 < 0.90:
         raise SystemExit(f"{dat_path.name} gain R2 {r2:.4f} < 0.90")
     if levels < 5:
         raise SystemExit(
             f"{dat_path.name} small-signal fit has only {levels} levels")
-    if error > 0.15 * gain:
+    if error > 0.15 * abs(gain):
         raise SystemExit(
             f"{dat_path.name} local-gain uncertainty {error:g} exceeds 15%")
-    disagreement = abs(gain - full_gain) / gain
+    disagreement = abs(gain - full_gain) / abs(gain)
     if disagreement > 0.25:
         raise SystemExit(
             f"{dat_path.name} local gain {gain:g} and full-span gain "
@@ -334,113 +509,118 @@ def read_gain(pdf_path):
     return gain
 
 
-def _numeric_fs(params):
-    """The config's fs, or None when it is "auto" (measured at startup)."""
-    try:
-        value = float(params.get("fs", 0.0))
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0.0 else None
+def dac_device(config, name):
+    matches = [device for device in config.get("pipeline", [])
+               if device.get("uri") == "anyloop:parport_dac"]
+    if len(matches) != 1:
+        raise SystemExit(f"{name} needs exactly one parport_dac device")
+    return matches[0].setdefault("params", {})
 
 
-def install_delay(params, axes, fs_hz, x_delay, y_delay, target_fs=None):
-    """Install a measured delay, in whatever form the config asked for.
+def set_directions(config, name, gain_configs, gains):
+    """Point each DAC axis the way fsp needs. Returns the new [y, x] scale.
 
-    A config on "delay": "auto" measures the delay itself every run and derives
-    the part it cannot measure from delay_ident_ms -- the identification, in
-    MILLISECONDS. Writing frame counts over that would replace a self-correcting
-    arrangement with numbers that are only valid at one frame rate, so the
-    identification goes in as time and the config keeps measuring."""
-    if params.get("delay") == "auto" or params.get("fs") == "auto":
-        params["delay_ident_ms"] = round(1e3 * x_delay / fs_hz, 4)
-        if axes["y"].get("delay") != "auto":
-            axes["y"]["delay_ident_ms"] = round(1e3 * y_delay / fs_hz, 4)
-        return
-    scale = (target_fs / fs_hz) if target_fs else 1.0
-    for target, value in ((params, x_delay * scale), (axes["y"], y_delay * scale)):
-        whole = int(value)
-        target["delay"] = whole
-        target["delay_frac"] = round(value - whole, 6)
+    fsp corrects with u = -disturbance / K and K > 0, so a positive command must
+    move the beam in the positive direction. With the wrong sign the loop pushes
+    the beam AWAY from centre until it hits the voltage limit. gains are the
+    measured [x, y] slopes at the scale each gain test used.
+    """
+    params = dac_device(config, name)
+    scale = list(params.get("scale", [1, 1]))
+    index = params.get("index", [0, 1])
+    for element, gain, test in ((1, gains[0], gain_configs[0]),
+                                (0, gains[1], gain_configs[1])):
+        tested = dac_device(test, "the gain test")
+        if tested.get("channel") != params.get("channel") or tested.get("index") != index:
+            raise SystemExit(f"{name} and the gain tests use different DAC channels")
+        channel = index.index(element)    # which output carries this axis
+        direction = tested["scale"][channel] * gain
+        scale[channel] = abs(scale[channel]) * (1 if direction > 0 else -1)
+    if any(value == 0 for value in scale):
+        raise SystemExit(f"{name} has a DAC scale of 0, so it cannot steer")
+    params["scale"] = scale
+    return scale
 
 
-def update_run_config(path, source_path, fs_hz, x_gain, y_gain,
-                      x_delay, y_delay):
-    """Atomically install a complete accepted calibration into an FSP run."""
-    with path.open(encoding="utf-8") as stream:
-        config = json.load(stream)
-    with source_path.open(encoding="utf-8") as stream:
-        source = json.load(stream)
-    # Install the exact camera and estimator that produced the calibration.
-    config_camera = camera_device(config)
-    source_camera = camera_device(source)
-    config_camera["params"] = source_camera.get("params", {}).copy()
-    config_fit = [device for device in config.get("pipeline", [])
-                  if device.get("uri") == "anyloop:fit_com"]
-    source_fit = [device for device in source.get("pipeline", [])
-                  if device.get("uri") == "anyloop:fit_com"]
-    if len(config_fit) != 1 or len(source_fit) != 1:
-        raise SystemExit("run and calibration source need one fit_com each")
-    config_fit[0]["params"] = source_fit[0].get("params", {}).copy()
+def install_plant(config, name, source, gains, delays, fs_hz):
+    """Put the measured numbers into one steering profile. Returns what changed.
+
+    K is the beam's movement as a fraction of the frame, so it holds for any
+    profile with the same frame size. The delay also depends on the exposure
+    and frame rate, so it only goes to profiles with the same camera timing.
+    """
     matches = [device for device in config.get("pipeline", [])
                if device.get("uri") == "anyloop:fsp"]
     if len(matches) != 1:
-        raise SystemExit(f"{path} needs exactly one fsp device")
+        raise SystemExit(f"{name} needs exactly one fsp device")
     params = matches[0].setdefault("params", {})
     axes = {axis: params.setdefault(axis, {}) for axis in ("x", "y")}
-    if params.get("fs") != "auto":
-        params["fs"] = fs_hz
-    if x_gain is not None:
-        axes["x"]["K"] = x_gain
-        axes["y"]["K"] = y_gain
-    if x_delay is not None:
-        install_delay(params, axes, fs_hz, x_delay, y_delay)
-    params["_auto_calibration"] = (
-        f"Automatically applied by run_calibration_suite: fs={fs_hz:.6g} Hz, "
-        f"Kx={x_gain if x_gain is not None else 'preserved'}, "
-        f"Ky={y_gain if y_gain is not None else 'preserved'}, "
-        f"delay_x={x_delay if x_delay is not None else 'preserved'} frames, "
-        f"delay_y={y_delay if y_delay is not None else 'preserved'} frames. "
-        "Camera, ROI and fit_com parameters were applied by the same survey.")
-    temporary = path.with_name(f".{path.name}.calibration.tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(config, stream, indent="\t")
-        stream.write("\n")
-    os.replace(temporary, path)
-    print(f"[calibration] updated run configuration {path}", flush=True)
+    camera = camera_device(config).get("params", {})
+    reference = camera_device(source).get("params", {})
+    changed = []
+    if gains and all(camera.get(key) == reference.get(key)
+                     for key in ("width", "height")):
+        axes["x"]["K"], axes["y"]["K"] = map(abs, gains)
+        changed.append("gain")
+    if delays and all(camera.get(key) == reference.get(key)
+                      for key in CAMERA_TIMING):
+        for target, value in ((params, delays[0]), (axes["x"], None),
+                              (axes["y"], delays[1])):
+            for key in ("delay", "delay_frac", "delay_auto_bias", "delay_ident_ms"):
+                target.pop(key, None)
+            if value is None:
+                continue    # x uses the global delay
+            if value < 1:
+                raise SystemExit(f"a delay of {value:.3f} frames is not believable")
+            target["delay"] = int(value)
+            target["delay_frac"] = round(value - int(value), 6)
+        params["fs"] = round(fs_hz, 2)
+        params["gap_trip"] = round(1.5 / fs_hz, 6)    # one missed frame trips it
+        changed.append("delay")
+    if changed:
+        parts = []
+        if "gain" in changed:
+            parts.append(f"Kx={abs(gains[0]):g}, Ky={abs(gains[1]):g}")
+        if "delay" in changed:
+            parts.append(f"delay x={delays[0]:.3f}, y={delays[1]:.3f} frames "
+                         f"at {fs_hz:.2f} Hz")
+        params["_calibration"] = (f"Measured by run_calibration_suite on "
+                                  f"{time.strftime('%Y-%m-%d %H:%M')}: "
+                                  + "; ".join(parts) + ".")
+    return changed
 
 
-def update_shared_plant(path, source_fs, x_gain, y_gain, x_delay, y_delay):
-    """Propagate physical plant gain/delay without changing waveform settings."""
-    with path.open(encoding="utf-8") as stream:
-        config = json.load(stream)
-    matches = [device for device in config.get("pipeline", [])
-               if device.get("uri") == "anyloop:fsp"]
-    if len(matches) != 1:
-        raise SystemExit(f"{path} needs exactly one fsp device")
-    params = matches[0].setdefault("params", {})
-    axes = {axis: params.setdefault(axis, {}) for axis in ("x", "y")}
-    target_fs = _numeric_fs(params)
-    if target_fs is None and params.get("fs") != "auto":
-        raise SystemExit(f"{path} has no positive fsp.fs")
-    if x_gain is not None:
-        axes["x"]["K"], axes["y"]["K"] = x_gain, y_gain
-    converted = None
-    if x_delay is not None:
-        # A target on "auto" takes the identification in ms and converts it at
-        # the rate it measures for itself; only a fixed-fs target needs the
-        # frame count converting here.
-        converted = target_fs is not None
-        install_delay(params, axes, source_fs, x_delay, y_delay, target_fs)
-    params["_shared_plant_calibration"] = (
-        f"Shared plant calibration propagated from a {source_fs:.6g} Hz run; "
-        f"gain {'updated' if x_gain is not None else 'preserved'}, delay "
-        f"{'converted in physical time to this frame rate' if converted else 'preserved'}.")
-    temporary = path.with_name(f".{path.name}.plant-calibration.tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(config, stream, indent="\t")
-        stream.write("\n")
-    os.replace(temporary, path)
-    print(f"[calibration] propagated shared plant values to {path}", flush=True)
+def save_profiles(update, gain_paths, gains, delays, fs_hz):
+    """Save an accepted calibration. Every profile is checked before any is written."""
+    source = json.loads(root_path(update["source_config"]).read_text(encoding="utf-8"))
+    main_path = root_path(update["config"])
+    paths = [main_path]
+    paths += [path for path in map(root_path, update.get("shared_configs", []))
+              if path.resolve() != main_path.resolve()]
+    ready = []
+    for path in paths:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if path is main_path:
+            # The camera gain and crop the calibration settled on.
+            copy_settings(camera_device(source), camera_device(config))
+            if tracker_device(config)["uri"] == tracker_device(source)["uri"]:
+                copy_settings(tracker_device(source), tracker_device(config))
+        changed = install_plant(config, path.name, source, gains, delays, fs_hz)
+        if gains:
+            # The direction is physical: it is the same for every profile.
+            before = list(dac_device(config, path.name).get("scale", [1, 1]))
+            scale = set_directions(config, path.name, [
+                json.loads(test.read_text(encoding="utf-8")) for test in gain_paths], gains)
+            changed.append("direction" if scale == before
+                           else f"direction (REVERSED: DAC scale {before} -> {scale})")
+        ready.append((path, config, changed))
+    for path, config, changed in ready:
+        if changed:
+            write_config(path, config, "calibration")
+        missing = host.uncalibrated(config)
+        print(f"[saved] {path.name}: {', '.join(changed) or 'nothing'}"
+              + (f" (still needs its own {', '.join(missing)})" if missing else ""),
+              flush=True)
 
 
 def hardware_summary():
@@ -479,8 +659,7 @@ def write_hardware_page(path, lines):
 
 
 def main():
-    (ROOT / "data" / "calibration" / "run_staging").mkdir(
-        parents=True, exist_ok=True)
+    host.STAGING.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser(
         description="Run gain/delay calibrations and combine their PDFs")
     parser.add_argument("manifest", type=Path)
@@ -493,13 +672,18 @@ def main():
                         help="skip gain tests and preserve existing K values")
     parser.add_argument("--skip-delay", action="store_true",
                         help="skip delay tests and preserve existing delays")
+    parser.add_argument("--stop-file", type=Path,
+                        help="stop safely as soon as this file exists")
+    parser.add_argument("--progress", action="store_true",
+                        help="print progress lines for the setup wizard")
     opts = parser.parse_args()
+    runner = Runner(opts.stop_file, opts.progress)
 
     manifest_path = opts.manifest.resolve()
     manifest = load_manifest(manifest_path)
     opts.skip_gain = opts.skip_gain or bool(manifest.get("skip_gain", False))
     opts.skip_delay = opts.skip_delay or bool(manifest.get("skip_delay", False))
-    anyloop = root_path(manifest.get("anyloop", "build/anyloop"))
+    anyloop = host.ANYLOOP
     anyloop_args = manifest.get("anyloop_args", [])
     output = root_path(manifest["output_file"])
     pdfunite = shutil.which("pdfunite")
@@ -543,6 +727,7 @@ def main():
     hardware_pdf = ROOT / "data/calibration/run_staging/hardware.pdf"
     if not opts.dry_run:
         write_hardware_page(hardware_pdf, hardware)    # first page of the report
+        host.give_back(hardware_pdf)
 
     park_command = [str(anyloop), *anyloop_args, str(park_config)]
     roi_command = [
@@ -554,15 +739,32 @@ def main():
         roi_command.extend(["--gain", str(roi["probe_gain"])])
     for config in roi_configs:
         roi_command.extend(["--config", str(config)])
+    if not opts.dry_run:
+        runner.catch_signals()
+    try:
+        return calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
+                         anyloop, anyloop_args, park_command, roi_command)
+    finally:
+        if runner.drove:
+            runner.park_at_end(park_command)
+        for folder in (host.STAGING, ROOT / "data" / "calibration", ROOT / "data"):
+            for path in [folder, *(folder.iterdir() if folder == host.STAGING else [])]:
+                host.give_back(path)
+
+
+def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
+              anyloop, anyloop_args, park_command, roi_command):
+    roi = manifest["roi_refresh"]
+
     def refresh_roi(reason):
         print(f"[park FSM at 0 V: {reason}] {' '.join(park_command)}",
               flush=True)
         print(f"[refresh ROI: {reason}] {' '.join(roi_command)}", flush=True)
         if not opts.dry_run:
-            subprocess.run(park_command, cwd=ROOT, check=True)
+            runner.drove = True
+            runner.anyloop(park_command)
             for attempt in range(roi.get("max_attempts", 3)):
-                result = subprocess.run(roi_command, cwd=ROOT)
-                if result.returncode == 0:
+                if runner.run(roi_command, check=False) == 0:
                     break
                 if attempt + 1 < roi.get("max_attempts", 3):
                     print(f"[refresh ROI] probe attempt {attempt + 1} "
@@ -575,8 +777,6 @@ def main():
     # indexes let long suites re-check a walking beam between drive tests;
     # len(runs) gives a final refresh immediately before steering is started.
     refresh_before_runs = set(roi.get("before_runs", [0, len(manifest["runs"])]))
-    refresh_roi("before COM survey")
-
     survey = manifest["com_survey"]
     survey_config = root_path(survey["config"])
     survey_capture = root_path(survey["capture"])
@@ -589,6 +789,14 @@ def main():
                  *camera_targets]:
         if not path.is_file():
             raise SystemExit(f"COM survey input not found: {path}")
+    if manifest.get("update_run") and not opts.dry_run:
+        match_operating_point(root_path(manifest["update_run"]["config"]),
+                              camera_targets)
+    max_rejected = survey.get("max_rejected_fraction", 0.25)
+    tracker = tracker_of(survey_targets)
+    runner.step(5, "Finding the beam")
+    refresh_roi("before COM survey")
+    runner.step(12, "Checking the beam")
     capture_command = [str(anyloop), *anyloop_args, str(survey_config)]
     exposure, gain = read_camera_settings(survey_config)
     measured_fs = float(survey["fs_hz"])
@@ -607,11 +815,13 @@ def main():
         # If the first survey changes exposure/gain, capture once more so the
         # tracker recommendation and gates describe the settings the sweep
         # will actually use. Never proceed from an unvalidated camera change.
-        for attempt in range(4):
+        attempts = 6    # the gain moves at most 30 per capture: 100 to 0, then a check
+        for attempt in range(attempts):
+            survey_capture.unlink(missing_ok=True)    # else file_sink keeps them all
             capture_log = ROOT / "data/calibration/run_staging/com_survey_capture.log"
             with capture_log.open("w", encoding="utf-8") as stream:
-                subprocess.run(capture_command, cwd=ROOT, check=True,
-                               stdout=stream, stderr=subprocess.STDOUT)
+                runner.anyloop(capture_command, stdout=stream,
+                               stderr=subprocess.STDOUT)
             exposure, gain = read_camera_settings(survey_config)
             measured_fs = measured_camera_fs(capture_log, survey["fs_hz"])
             analyze_command = [
@@ -625,33 +835,30 @@ def main():
             ]
             analyzer_log = ROOT / "data/calibration/run_staging/com_survey_analyzer.log"
             with analyzer_log.open("w", encoding="utf-8") as stream:
-                subprocess.run(analyze_command, cwd=ROOT, check=True,
-                               stderr=stream)
+                runner.run(analyze_command, stderr=stream)
             with survey_result.open(encoding="utf-8") as stream:
                 survey_values = json.load(stream)
-            # Passing fit parameters are already adequate for the live beam.
             # Do not chase a brightness target after a pass; camera changes
-            # are reserved for a failed fit (darkness or saturation), then
+            # are reserved for a failed check (darkness or saturation), then
             # validated by the next capture.
             changed = False
-            if survey_values.get("recommendation") != "fit_com":
+            if survey_problem(survey_values, tracker, max_rejected):
                 changed = apply_camera(
                     survey_result, camera_targets,
                     survey.get("lock_exposure", False))
             if not changed:
                 break
-            if attempt < 3:
+            if attempt < attempts - 1:
                 print("[COM survey] camera settings changed; recapturing "
                       "before the sweeps", flush=True)
         else:
             raise SystemExit(
-                "COM survey camera recommendation did not converge after "
-                "four captures; refusing an unvalidated sweep")
-        apply_survey(survey_result, survey_targets,
-                     survey.get("max_rejected_fraction", 0.25))
+                f"the camera gain did not settle after {attempts} captures. Apart "
+                "from parking at 0 V, the mirror was not driven.")
+        apply_survey(survey_result, survey_targets, max_rejected)
 
     if opts.com_only:
-        print("[COM survey] fit_com-only validation complete; actuator "
+        print("[COM survey] beam check complete; actuator "
               "calibrations were not run", flush=True)
         return 0
 
@@ -671,6 +878,9 @@ def main():
             print(f"[{run['name']}] skipped by --skip-delay", flush=True)
             continue
         selected_runs.append(run)
+    rates = []
+    tests_done, tests = 0, sum(len(run.get("prbs_amplitudes") or [None])
+                               for run in selected_runs)
     for run_index, run in enumerate(selected_runs):
         if roi.get("before_each_run", False) or (
                 run_index in refresh_before_runs and run_index != 0):
@@ -699,12 +909,14 @@ def main():
                         not roi.get("before_each_run", False)
                         or variant_index > 0):
                     refresh_roi(f"before {label}")
+                runner.step(20 + 70 * tests_done // tests, f"Measuring: {label}")
+                tests_done += 1
                 # Build amplitude variants only after the ROI refresh, so the
                 # temporary config includes the newly written crop instead of
                 # retaining the position from before the refresh.
                 run_config = config
-                if amplitude is not None:
-                    run_config = prbs_variant(config, run_pdf, amplitude)
+                if not opts.dry_run:
+                    run_config = test_variant(config, run_pdf, amplitude)
                     temporary_configs.append(run_config)
                 command = [str(anyloop), *anyloop_args, str(run_config)]
                 print(f"[{label}] {' '.join(command)}", flush=True)
@@ -714,7 +926,7 @@ def main():
                 previous_mtime = (run_pdf.stat().st_mtime_ns
                                   if run_pdf.exists() else None)
                 started = time.time_ns()
-                subprocess.run(command, cwd=ROOT, check=True)
+                runner.anyloop(command)
                 if not run_pdf.is_file():
                     raise SystemExit(f"{label} did not create {run_pdf}")
                 if previous_mtime is not None \
@@ -726,7 +938,9 @@ def main():
                     raise SystemExit(
                         f"{label} produced an unexpectedly old {run_pdf}")
                 if amplitudes:
-                    delays.append((amplitude, read_prbs_delay(run_pdf)))
+                    delay, rate = read_prbs_delay(run_pdf)
+                    delays.append((amplitude, delay))
+                    rates.append(rate)
                 elif any(device.get("uri") == "anyloop:gain_test"
                          for device in json.loads(
                              run_config.read_text(encoding="utf-8"))
@@ -750,27 +964,23 @@ def main():
                     "plant dynamics are amplitude-dependent")
             run_results[run["name"]] = statistics.median(values)
 
-    if len(manifest["runs"]) in refresh_before_runs:
-        refresh_roi("after calibrations / before steering_par_fsp")
-
     update = manifest.get("update_run")
     if update and not opts.dry_run:
-        target = root_path(update["config"])
-        x_gain = None if opts.skip_gain else run_results[update["x_gain_run"]]
-        y_gain = None if opts.skip_gain else run_results[update["y_gain_run"]]
-        x_delay = (None if opts.skip_delay
-                   else run_results[update["x_delay_run"]])
-        y_delay = (None if opts.skip_delay
-                   else run_results[update["y_delay_run"]])
-        update_run_config(
-            target, root_path(update["source_config"]), measured_fs,
-            x_gain, y_gain, x_delay, y_delay)
-        for shared in update.get("shared_configs", []):
-            shared_path = root_path(shared)
-            if shared_path.resolve() == target.resolve():
-                continue
-            update_shared_plant(shared_path, measured_fs,
-                                x_gain, y_gain, x_delay, y_delay)
+        gains = delays = None
+        if not opts.skip_gain:
+            gains = [run_results[update[key]] for key in ("x_gain_run", "y_gain_run")]
+        if not opts.skip_delay:
+            delays = [run_results[update[key]] for key in ("x_delay_run", "y_delay_run")]
+        fs_hz = statistics.median(rates) if rates else None
+        if rates and max(rates) - min(rates) > 0.03 * fs_hz:
+            raise SystemExit(
+                f"the loop rate changed during the tests ({min(rates):.0f} to "
+                f"{max(rates):.0f} Hz), so the delay cannot be trusted")
+        runner.check()
+        runner.step(93, "Saving the results")
+        configs = {run["name"]: root_path(run["config"]) for run in manifest["runs"]}
+        save_profiles(update, [configs[update[key]] for key in ("x_gain_run", "y_gain_run")],
+                      gains, delays, fs_hz)
 
     if not inputs:
         print("[combine] no actuator reports requested", flush=True)
@@ -790,9 +1000,14 @@ def main():
                         str(temporary)],
                        cwd=ROOT, check=True)
         os.replace(temporary, output)
+        for report in (output, *inputs, *(pdf.with_suffix(".dat") for pdf in inputs),
+                       *(pdf.with_name(f"{pdf.stem}_traces.dat") for pdf in inputs)):
+            if report.exists():
+                host.give_back(report)
     finally:
         temporary.unlink(missing_ok=True)
     print(f"combined calibration report written to {output}")
+    runner.step(100, "Calibrated")
     return 0
 
 

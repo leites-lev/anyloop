@@ -83,6 +83,27 @@ bash choose_camera.sh           # lists the connected ZWO cameras
 `Setup/setup_anyloop.sh` asks for all three in the setup wizard.
 
 
+Calibrating
+-----------
+
+Steering stays off until it is calibrated on your bench: `fsp` refuses to start
+while a profile says `"uncalibrated"`. **Calibrating moves the mirror**, by up to
+1 V each way. The setup wizard offers it at the end, or run it yourself:
+
+```sh
+bash calibrate.sh
+```
+
+It asks which beam you use, checks that the beam is usable, measures the gain (K)
+and the loop delay of each axis, and saves them to the steering profiles only if
+every test passes. It always parks the mirror at 0 V at the end, even if you stop
+it with Ctrl-C. Calibrate again if the beam, camera or DAC changes.
+
+`fsp` can also estimate the delay itself (`"auto"`), but that has not been
+validated on the bench and is off in every profile.
+
+
+
 Uninstalling
 ------------
 

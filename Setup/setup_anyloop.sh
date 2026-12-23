@@ -2,13 +2,13 @@
 # Set up anyloop on Ubuntu or Debian (64-bit Intel/AMD). As your normal user:
 #   bash Setup/setup_anyloop.sh
 # On a desktop this opens the setup wizard (setup_wizard.py), which runs this
-# script again with --install and then --build. Without one (e.g. SSH) it does
-# both as plain text.
+# script again with --install, --build and --calibrate. Without one (e.g. SSH) it does
+# the first two as plain text, and tells you how to calibrate.
 #
 # This file also works alone: it then downloads the full repo first, to
 # ~/anyloop_levfork/anyloop or the folder you give:
 #   bash setup_anyloop.sh [FOLDER]
-# Nothing here drives the DAC.
+# Only --calibrate drives the DAC, and the wizard asks first.
 set -Eeuo pipefail
 [[ $(uname -m) == x86_64 && $EUID != 0 ]] || { echo 'Use 64-bit Intel/AMD Linux, not as root.'; exit 1; }
 
@@ -72,13 +72,14 @@ install_software() {
     python3 python3-numpy python3-scipy python3-matplotlib
 
   step 50 'Installing the ZWO camera library'
-  download=$(mktemp -d)    # kept afterwards
+  download=$(mktemp -d)
   curl -fL --retry 3 'https://dl.zwoastro.com/software?app=DeveloperCameraSdk&platform=linux&region=Overseas' -o "$download/zwo.zip"
   unzip -q "$download/zwo.zip" '*ASI_linux_mac_SDK*.tar.bz2' -d "$download"
   tar -xjf "$download"/ASI_Camera_SDK/ASI_linux_mac_SDK*.tar.bz2 -C "$download"
   sdk=$(dirname "$(find "$download" -name asi.rules -print -quit)")
   sudo cp -a "$sdk"/x64/libASICamera2.so* /usr/local/lib/
   sudo install -m 644 "$sdk/asi.rules" /etc/udev/rules.d/99-asi.rules
+  rm -rf -- "$download"    # 215 MB, and /tmp is often held in memory
   sudo ldconfig
   sudo udevadm control --reload-rules
   sudo udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=03c3    # apply to connected cameras
@@ -114,13 +115,14 @@ build_anyloop() {    # build_anyloop CARD DAC CAMERA; an empty one is chosen lat
   if [[ -r /sys/kernel/security/lockdown ]] && ! grep -qF '[none]' /sys/kernel/security/lockdown; then
     echo 'WARNING: the DAC needs kernel lockdown off. Turn off Secure Boot in the BIOS.'
   fi
-  echo 'Setup finished. Next, check the DAC voltages, then calibrate.'
+  echo "Setup finished. Steering stays off until you check the DAC voltages and run: bash $PWD/calibrate.sh"
 }
 
 # ---- Start ----
 case ${1:-} in
   --install) install_software ;;
   --build) build_anyloop "${2:-}" "${3:-}" "${4:-}" ;;
+  --calibrate) exec bash calibrate.sh "$2" --wizard "$3" ;;
   '')
     if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
       install_missing python3 python3-tk

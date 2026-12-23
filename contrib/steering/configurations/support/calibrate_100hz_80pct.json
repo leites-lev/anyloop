@@ -97,6 +97,7 @@
 		"config": "contrib/steering/configurations/run_100hz_80pct.json",
 		"source_config": "contrib/steering/configurations/support/calibrate_100hz_80pct_x.json",
 		"shared_configs": [
+			"contrib/steering/configurations/run_dc.json",
 			"contrib/steering/configurations/run_1000hz_20pct.json",
 			"contrib/steering/configurations/run_1hz_20pct.json",
 			"contrib/steering/configurations/steering_par_fsp.json"

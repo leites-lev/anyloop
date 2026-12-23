@@ -11,10 +11,11 @@ Usage: contrib/steering/tools/run_steering_recorded.sh [CONFIG] [OPTIONS]
 
 Config selection (default: --live):
   --live             Primary live steering config
+  --dc               Continuous (DC) beam config
   --1000             1000 Hz, 20% optical-duty config
   --100              100 Hz, 80% optical-duty config
   --1                1 Hz, 20% optical-duty config
-  -c, --config NAME  NAME is live, 1000, 100, or 1
+  -c, --config NAME  NAME is live, dc, 1000, 100, or 1
   --beam NAME        Beam label for --live (default: unspecified)
   --session NAME     Session folder (default: today_YYYY-MM-DD)
   -l, --label NAME   Additional descriptive run label
@@ -38,6 +39,7 @@ while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--no-recenter) RECENTER=0 ;;
 		--live) PROFILE=live ;;
+		--dc) PROFILE=dc ;;
 		--1000) PROFILE=1000 ;;
 		--100) PROFILE=100 ;;
 		--1) PROFILE=1 ;;
@@ -74,6 +76,14 @@ case "$PROFILE" in
 		PROFILE_NAME=live_1000hz_20pct
 		DEFAULT_BEAM=1000hz-20pct
 		DEFAULT_LABEL=primary
+		;;
+	dc)
+		PROFILE=1000
+		CONFIG=contrib/steering/configurations/run_dc.json
+		OUTPUT_SUFFIX=_dc
+		PROFILE_NAME=dc
+		DEFAULT_BEAM=dc
+		DEFAULT_LABEL=standard
 		;;
 	1000|1000hz|1000hz_20pct)
 		PROFILE=1000

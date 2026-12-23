@@ -55,6 +55,9 @@ Notes / gotchas (why the arithmetic is what it is):
 import argparse, copy, glob, json, os, re, struct, subprocess, sys, time
 import numpy as np
 
+sys.dont_write_bytecode = True    # these run as root; leave no root-owned cache
+import host    # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
 PROBE_CFG = os.path.join(
@@ -62,7 +65,7 @@ PROBE_CFG = os.path.join(
     "probe_frame.json")
 REF_CFG = os.path.join(
     ROOT, "contrib", "steering", "configurations", "steering_par_fsp.json")
-ANYLOOP = os.path.join(ROOT, "build", "anyloop")
+ANYLOOP = str(host.ANYLOOP)
 CAMERA_FILE = os.path.join(ROOT, "camera.json")   # from choose_camera.sh
 
 # a camera_name no real camera can match, so asi_source enumerates the lot and
@@ -107,7 +110,8 @@ def list_cameras():
     st = copy.deepcopy(st)
     st["params"]["camera_name"] = ENUM_NAME
     tmp = os.path.join(ROOT, ".find_roi_enum.json")
-    json.dump({"pipeline": [st]}, open(tmp, "w"))
+    with open(tmp, "w") as stream:
+        json.dump(host.convert({"pipeline": [st]}), stream)
     try:
         p = subprocess.run([ANYLOOP, tmp], cwd=ROOT, capture_output=True,
                            text=True)
@@ -166,8 +170,16 @@ def capture(exposure, gain=None, camera=None, sensor=None, index=None):
         if "file_sink" in st.get("uri", ""):
             out = st["params"]["filename"]
     out = out if os.path.isabs(out) else os.path.join(ROOT, out)
+    # file_sink keeps every earlier capture under a new number. A full-sensor
+    # probe can be 480 MB and a calibration takes about eight, so keep only
+    # the latest one.
+    fresh = os.path.join(os.path.dirname(out), f".probe-{os.getpid()}.aylp")
+    for st in cfg["pipeline"]:
+        if "file_sink" in st.get("uri", ""):
+            st["params"]["filename"] = fresh
     tmp = os.path.join(ROOT, ".find_roi_probe.json")
-    json.dump(cfg, open(tmp, "w"))
+    with open(tmp, "w") as stream:
+        json.dump(host.convert(cfg), stream)
     try:
         print(f"# capturing (exp={params['exposure']}us, gain={params['gain']}) "
               "-- give the beam ~30 s to park...",
@@ -182,8 +194,11 @@ def capture(exposure, gain=None, camera=None, sensor=None, index=None):
             if probe.stdout:
                 print(probe.stdout, file=sys.stderr, end="")
             probe.check_returncode()
+        os.replace(fresh, out)
     finally:
         os.remove(tmp)
+        if os.path.exists(fresh):
+            os.remove(fresh)
     return out
 
 

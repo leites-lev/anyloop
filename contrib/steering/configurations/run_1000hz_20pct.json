@@ -1,6 +1,6 @@
 {
 	"_1 isolate cores (after every reboot)": "contrib/camera_pcie_hardware/perf_mode.sh --on   [--status to check, --off to revert]",
-	"_2 calibrate for a new beam": "sudo chrt -f 80 taskset -c 2 python3 contrib/calibration-scripts/tools/run_calibration_suite.py contrib/steering/configurations/support/calibrate_1000hz_20pct.json --skip-delay   [writes K into ALL FOUR steering profiles, not just this one -- the plant is physical and they share it. Drop --skip-delay to re-measure the delay too, which updates delay_ident_ms everywhere the same way.]",
+	"_2 calibrate for a new beam": "bash calibrate.sh 1000hz_20pct   [MOVES THE MIRROR. Measures K and the delay and saves them here. K also goes to the other profiles with the same frame size, and the delay to those with the same camera timing.]",
 	"_3 run without saving": "sudo python3 contrib/steering/tools/run_steering.py 1000hz_20pct",
 	"_4 run and archive": "contrib/steering/tools/run_steering_recorded.sh --1000",
 	"_why": "doc/steering_runbook.md -- what each step does, what to check in the gain .dat before closing the loop, and what is measured at startup rather than configured. Superseded bench numbers: doc/steering_bench_history.md.",
@@ -103,14 +103,10 @@
 			"params": {
 				"type": "vector",
 				"units": "V",
-				"_delay_auto": "AUTO as of 2026-08-13. fs, the transport delay and the delay bias are all MEASURED at startup, in one pass during the hold: fsp times its own loop period, the source publishes how long the pipeline takes downstream of it, and the estimate is installed before the loop closes. What is NOT measurable in the loop -- sensor integration and readout, DAC zero-order hold, actuator lag -- comes from delay_ident_ms, the last IDENTIFIED end-to-end delay in MILLISECONDS (2.36 fr at 471 Hz = 5.011 ms), which is the one unit that does not move with the frame rate: the bias is recovered as (delay_ident_ms - measured compute) and converted at the rate actually achieved. That is what lets the auto ROI change the frame rate without invalidating anything here. delay_frac and the numeric fs are inert. RE-RUN THE PRBS DELAY MEASUREMENT (drop --skip-delay from the calibration command at the top) after any optics change, and put its result in delay_ident_ms -- everything else follows from it.",
-				"delay": "auto",
-				"delay_auto_bias": "auto",
-				"_delay_ident_ms": "AUTO: no identification is asserted here. fsp models the sensor path from the exposure the camera publishes: exposure/2 + 2.5 frames. THE 2.5 IS MEASURED, not assumed -- removing the exposure half from this bench's four Bode identifications leaves 2.53-2.67 frames every time (3788 Hz/exp 50us: 2.67, 2.53; 2310 Hz/exp 400us: 2.56, 2.66), i.e. about two frames of camera pipelining plus the half-frame DAC hold. The model reproduces both of those to within 4%. At this profile's 471 Hz / 1000 us it gives 2.74 frames against the 2.36 that was being carried operationally -- and that one is the outlier, not identified but inherited (see doc/steering_bench_history.md). Erring long costs rejection; erring short regenerates. It is still a model: it cannot see actuator lag. Step 2 without --skip-delay measures the delay by PRBS and writes a real number into every profile.",
-				"delay_ident_ms": "auto",
-				"delay_frac": 0.36,
-				"fs": "auto",
-				"gap_trip": "auto",
+				"_delay": "delay (in frames), fs and gap_trip are MEASURED by the calibration, which writes numbers here: bash calibrate.sh 1000hz_20pct. Until then fsp refuses to start. \"auto\" also exists but is OFF: it estimates the delay from a model and has not been validated on the bench. See doc/devices/fsp.md.",
+				"delay": "uncalibrated",
+				"fs": "uncalibrated",
+				"gap_trip": "uncalibrated",
 				"_latest_successful_2026_08_13": "Controller restored from data/steering_runs/last_night_2026-08-12_to_2026-08-13/02-05-00_beam-1000hz-20pct_controller-nlms512/config_used.json, the preserved 1-ms/471-Hz run that actually tested the 512-tap NLMS on the integrated 1-kHz/20% beam. Waveform-specific camera, COM, sinks, measured gains/delay, and later gap handling remain in this canonical file.",
 				"broad_order": 512,
 				"broad_mu": 0.03,
@@ -154,8 +150,7 @@
 				"trip_frames": 8,
 				"beam_recover_ramp": 0.5,
 				"y": {
-					"delay": "auto",
-					"delay_frac": 0.36,
+					"delay": "uncalibrated",
 					"K": 0.152174,
 					"r": 1.0,
 					"freqs": [

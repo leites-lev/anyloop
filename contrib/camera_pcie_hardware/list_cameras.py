@@ -16,6 +16,9 @@ NO_SERIAL = 16    # ASI_ERROR_GENERAL_ERROR
 
 
 def load_library():
+    installed = ROOT / "install/lib/anyloop/libASICamera2.so"    # the aylp_fsm plugin
+    if installed.exists():
+        return ctypes.CDLL(str(installed))
     try:
         return ctypes.CDLL("libASICamera2.so")
     except OSError:    # not installed system-wide: look where meson.build does

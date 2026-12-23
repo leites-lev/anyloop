@@ -33,10 +33,8 @@ matches the 1000 Hz, 20% duty profile. See that directory's README for details.
 Calibrate gain and delay for the 1000 Hz, 20% duty beam with:
 
 ```sh
-sudo chrt -f 80 taskset -c 2 python3 \
-  contrib/calibration-scripts/tools/run_calibration_suite.py \
-  contrib/steering/configurations/support/calibrate_1000hz_20pct.json
+bash calibrate.sh 1000hz_20pct
 ```
 
-For the 100 Hz, 80% duty beam use `calibrate_100hz_80pct.json` from the same
-folder. Each writes its results into the matching run profile.
+This moves the mirror. `dc`, `100hz_80pct` and `1hz_20pct` work the same way. See
+[doc/steering_runbook.md](../doc/steering_runbook.md).
