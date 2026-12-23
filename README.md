@@ -18,6 +18,22 @@ copy of the MPL was not distributed with this repository, you can obtain one at
 Installing
 ----------
 
+On Ubuntu or Debian, download the setup file and run it:
+
+```sh
+wget https://raw.githubusercontent.com/leites-lev/anyloop/main/Setup/setup_anyloop.sh
+bash setup_anyloop.sh
+```
+
+It downloads this full repo to `~/anyloop_levfork/anyloop` (or the folder you
+add to the command) and opens a setup wizard. From an existing checkout, run
+`bash Setup/setup_anyloop.sh` instead.
+
+To add only the fast steering mirror devices to the main anyloop, use the
+[aylp_fsm plugin](https://github.com/bnl-lab4/aylp_fsm) instead.
+
+To install by hand:
+
 You will need the following packages to compile and run anyloop from source:
 
 - meson
@@ -64,7 +80,7 @@ and which camera (writes `camera.json`; recalibrate after changing it):
 bash choose_camera.sh           # lists the connected ZWO cameras
 ```
 
-`Setup/setup_anyloop.sh` asks for all three in a setup window.
+`Setup/setup_anyloop.sh` asks for all three in the setup wizard.
 
 
 Uninstalling
