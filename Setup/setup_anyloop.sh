@@ -122,7 +122,7 @@ build_anyloop() {    # build_anyloop CARD DAC CAMERA; an empty one is chosen lat
 case ${1:-} in
   --install) install_software ;;
   --build) build_anyloop "${2:-}" "${3:-}" "${4:-}" ;;
-  --calibrate) exec bash calibrate.sh "$2" --wizard "$3" ;;
+  --calibrate) exec bash calibrate.sh "${@:2}" ;;
   '')
     if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
       install_missing python3 python3-tk

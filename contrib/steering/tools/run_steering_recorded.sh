@@ -122,6 +122,8 @@ esac
 # and set -e stops us here; pass --no-recenter to run on the config as it
 # stands. SETTLE gives the beam time to park before the probe.
 if [ "$RECENTER" = 1 ]; then
+	echo "holding the mirror where $CONFIG starts"
+	sudo python3 contrib/calibration-scripts/tools/host.py park "$CONFIG" >/dev/null
 	echo "recentering ROI on $CONFIG (find_roi, ${SETTLE}s settle)"
 	python3 contrib/calibration-scripts/tools/find_roi.py \
 		--settle "$SETTLE" --ref-config "$CONFIG" \

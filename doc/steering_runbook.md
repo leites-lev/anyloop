@@ -23,14 +23,21 @@ bash calibrate.sh dc     # or 1000hz_20pct, 100hz_80pct, 1hz_20pct
 ```
 
 It copies the profile's own camera and tracker settings into the test configs,
-finds the beam, checks it, then measures K and the delay of each axis. Nothing is
+finds the beam, picks the frame size that contains it, checks it, then measures K
+and the delay of each axis. Nothing is
 saved unless every test passes, and the mirror is parked at 0 V at the end
 however the run ends.
 
-- **K** goes to every profile with the same frame size.
+- **K** goes to every profile, converted to that profile's frame size.
+- **The starting voltage** (`parport_dac`'s `offset`) goes to every profile. It is
+  0 V, and the loop corrects a small offset itself, unless you add `--center`. That
+  is for a beam that is off the camera or cut off by its edge: it searches with
+  `spiral_search` up to 4 V, then 9 V, and keeps the smallest voltage that brings
+  the whole frame onto the sensor. `run_steering.py` holds that voltage before it
+  crops the camera. Calibrating again without `--center` puts it back to 0 V.
 - **The direction** of each axis (the sign of the DAC `scale`) goes to every profile.
 - **The delay, `fs` and `gap_trip`** go only to profiles with the same camera
-  timing (frame size, exposure, bandwidth), because they depend on it. So
+  timing (exposure, bandwidth, readout mode), which also take the new frame size. So
   `1000hz_20pct` also covers `steering_par_fsp.json`, while the DC, 100 Hz
   and 1 Hz profiles each need their own run. Set the beam to continuous for `1hz_20pct`.
 
