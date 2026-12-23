@@ -44,7 +44,6 @@
 		{
 			"uri": "file:/home/fsl/anyloop_levfork/anyloop/build/asi_source.so",
 			"params": {
-				"camera_name": "ASI290MM",
 				"width":   64,
 				"height":   64,
 				"start_x": 1188,
@@ -146,7 +145,6 @@
 			"_scale_sign": "x keeps the NEGATIVE sign the piplate config used (was -2, now -1.0). That inversion is a property of the optical/mechanical path, not of the converter, so it carries over even though the magnitude does not. It is what made Kx come out sign-positive. If the push test now says otherwise, fix it HERE and re-run -- do not fix it by flipping the sign of K.",
 			"uri": "anyloop:parport_dac",
 			"params": {
-				"pci": "0000:06:00.2",
 				"backend": "mmio",
 				"link": "spi",
 				"channel": [0, 1],

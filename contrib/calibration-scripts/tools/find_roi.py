@@ -15,10 +15,10 @@ Usage:
     contrib/calibration-scripts/tools/find_roi.py --write         # ALSO edit start_x/start_y into the configs
 
 Notes / gotchas (why the arithmetic is what it is):
-  * WHICH CAMERA THE PROBE USES is taken from --ref-config (default
-    contrib/steering/configurations/steering_par_fsp.json), not from probe_frame.json, so the ROI is
-    always computed for the sensor the loop actually runs on. --camera
-    overrides it. The full-sensor width/height are then read back from the
+  * WHICH CAMERA THE PROBE USES is the one choose_camera.sh saved in
+    camera.json, the same one the loop opens (unless --ref-config names its
+    own), so the ROI is always computed for the sensor the loop actually runs
+    on. --camera overrides it. The full-sensor width/height are then read back from the
     camera itself (asi_source logs every connected camera's MaxWidth/MaxHeight
     before it matches one), because they are a property of the sensor and
     hardcoding them is how you end up probing an ASI290MM's 1936x1096 on an
@@ -63,6 +63,7 @@ PROBE_CFG = os.path.join(
 REF_CFG = os.path.join(
     ROOT, "contrib", "steering", "configurations", "steering_par_fsp.json")
 ANYLOOP = os.path.join(ROOT, "build", "anyloop")
+CAMERA_FILE = os.path.join(ROOT, "camera.json")   # from choose_camera.sh
 
 # a camera_name no real camera can match, so asi_source enumerates the lot and
 # then bails -- see list_cameras()
@@ -418,8 +419,8 @@ def main():
                     help="seconds to wait for the FSM to park before capturing (default 30; "
                          "the beam drifts for ~30 s after the hold starts). Use 0 to skip.")
     ap.add_argument("--camera", default=None,
-                    help="camera_name substring to probe with (default: whatever "
-                         "--ref-config asks for)")
+                    help="camera_name substring to probe with (default: the "
+                         "camera choose_camera.sh saved)")
     ap.add_argument("--camera-index", type=int, default=None,
                     help="enumeration index to probe, overriding --camera. Two "
                          "cameras of the same model share a name and the first "
@@ -443,12 +444,15 @@ def main():
     else:
         ref_params = camera_params_from_config(args.ref_config) or {}
         camera = args.camera or ref_params.get("camera_name")
-        if camera is None:
-            sys.exit(f"no camera_name in {args.ref_config} and none given -- "
-                     "pass --camera")
-        if not args.camera:
-            print(f"# camera \"{camera}\" taken from "
-                  f"{os.path.relpath(args.ref_config, ROOT)}", file=sys.stderr)
+        name = camera
+        if camera is None and args.camera_index is None:
+            # Leave the probe config without a camera too: asi_source then
+            # opens the one in camera.json, serial number and all.
+            try:
+                name = json.load(open(CAMERA_FILE))["camera_name"]
+            except (OSError, ValueError, KeyError):
+                sys.exit("no camera chosen -- run: bash "
+                         + os.path.join(ROOT, "choose_camera.sh"))
         if args.camera_index is not None:
             cams = list_cameras()
             if not 0 <= args.camera_index < len(cams):
@@ -459,7 +463,7 @@ def main():
                   file=sys.stderr)
             sensor = (sw, sh)
         else:
-            sensor = sensor_size(camera)
+            sensor = sensor_size(name)
         if sensor is None:
             print("# WARNING: falling back to probe_frame.json's width/height "
                   "-- if they are not this sensor's full size the CoM will be "

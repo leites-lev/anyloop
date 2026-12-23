@@ -34,3 +34,9 @@ __pycache__/
 
 # KiCad local history contains its own repository; keep it local.
 **/.history/
+
+# this bench's hardware -- written by the choose_*.sh scripts
+/dac.json
+/dac.json.bak
+/pcie.json
+/camera.json

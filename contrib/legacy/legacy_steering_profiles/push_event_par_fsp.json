@@ -6,7 +6,6 @@
 		{
 			"uri": "file:/home/fsl/anyloop_levfork/anyloop/build/asi_source.so",
 			"params": {
-				"camera_name": "ASI290MM",
 				"width": 64,
 				"height": 64,
 				"start_x": 1188,
@@ -150,7 +149,6 @@
 		{
 			"uri": "anyloop:parport_dac",
 			"params": {
-				"pci": "0000:06:00.2",
 				"backend": "mmio",
 				"link": "spi",
 				"channel": [0, 1],

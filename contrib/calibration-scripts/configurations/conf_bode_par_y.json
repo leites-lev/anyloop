@@ -33,7 +33,6 @@
 		{
 			"uri": "file:/home/fsl/anyloop_levfork/anyloop/build/asi_source.so",
 			"params": {
-				"camera_name": "ASI290MM",
 				"width":   64,
 				"height":   64,
 				"_retuned_2026_08_07": "Camera, tracker and drive settings brought into line with conf_bode_par_x.json's 2026-08-07 retune -- see the four dated _ notes in that file for the measurements behind each one. Summary: ROI 1084/414 (measured AT the operating ROI, not from a full-sensor probe, which read 10 px off in both axes); gain 0 -> 50 (the chopped source's dim phase was falling under min_amplitude and re-acquiring with the mirror PARKED, before any drive existed); fit_com gates re-derived for the current beam, which is wider (sigma ~8.2) and was dimmer than the 08-06 survey; max_iter 4 -> 12 and max_us -> 0 because a 4-iteration warm-started LM under-reports fast beam motion and its compute time sits INSIDE the measured tau; amplitude 0.4 -> 0.15, which the x-axis drive ladder showed is inside the linear range. freq_end 100 -> 200: tau is a FULL-BAND phase slope and 5-100 Hz is not enough lever arm -- this is the same trap the _delay_warning in steering_par_fsp.json describes for the *_small* sweeps. avoid_freqs was null here and is now populated from the x config's measured bench-line list.",
@@ -121,7 +120,6 @@
 			"uri": "anyloop:parport_dac",
 			"params": {
 				"delay_ns": 1000,
-				"pci": "0000:06:00.2",
 				"backend": "mmio",
 				"link": "spi",
 				"channel": [0, 1],

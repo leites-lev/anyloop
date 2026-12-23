@@ -44,6 +44,28 @@ meson compile -C build
 sudo meson install -C build
 ```
 
+If you drive the parallel-port DAC, say once which board you have. This writes
+`dac.json` in the repo (git ignores it), and `parport_dac` won't start without
+it:
+```sh
+bash choose_dac.sh 4channel     # DAC81404 EVM
+bash choose_dac.sh 2channel     # dual DAC81401 board
+```
+
+and which PCIe card drives it (writes `pcie.json`):
+
+```sh
+bash choose_pcie.sh             # lists the connected cards
+```
+
+and which camera (writes `camera.json`; recalibrate after changing it):
+
+```sh
+bash choose_camera.sh           # lists the connected ZWO cameras
+```
+
+`Setup/setup_anyloop.sh` asks for all three in a setup window.
+
 
 Uninstalling
 ------------

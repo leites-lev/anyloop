@@ -6,13 +6,17 @@
 //   {"uri": "file:/home/fsl/anyloop_levfork/anyloop/build/asi_source.so", "params": {...}}
 //
 // Parameters:
-//   "camera_name" (string): name substring to match (default: "ASI290MM")
-//   "camera_index" (int):   enumeration index to open, overriding camera_name.
-//                 Default -1 = match by name. Two cameras of the same model
-//                 report the SAME name, so a substring cannot tell them apart
-//                 and the first match always wins -- on a rig with two
-//                 ASI290MMs that silently pins you to one of them. The
-//                 startup log lists every camera with its index; use that.
+//   Which camera -- normally none of these three are in the config. They come
+//   from camera.json in the root of the source tree this was built from, which
+//   choose_camera.sh writes and git ignores. If the config sets any of them,
+//   camera.json is not used at all. If neither does, init refuses to start.
+//   "camera_name" (string): name substring to match
+//   "camera_serial" (string): serial number to match as well, 16 hex digits.
+//                 Two cameras of the same model report the SAME name, and this
+//                 tells them apart. Some cameras don't have one.
+//   "camera_index" (int):   enumeration index to open, overriding the other two.
+//                 The startup log lists every camera with its index, but the
+//                 index can change when cameras are plugged in differently.
 //   "width"       (int|"auto"): ROI width; auto sizes it to the beam
 //   "height"      (int|"auto"): ROI height; auto sizes it to the beam
 //   "start_x"     (int|"auto"): ROI left edge; auto centers it on the beam
@@ -80,8 +84,10 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <gsl/gsl_matrix.h>
 #include <json-c/json.h>
 #include "anyloop.h"
@@ -98,6 +104,17 @@
 // window because a controller doing an auto-delay estimate has only the startup
 // hold to work with: at 471 Hz this publishes about twice a second.
 #define ASI_TIMING_WINDOW 256
+
+// Which camera this bench has; written by choose_camera.sh
+#ifndef ASI_CAMERA_FILE
+#define ASI_CAMERA_FILE AYLP_SOURCE_DIR "/camera.json"
+#endif
+
+struct camera_choice {
+	const char *name;	// substring, or null for any
+	const char *serial;	// 16 hex digits, or null for any
+	int index;		// overrides both unless negative
+};
 
 
 struct asi_source_data {
@@ -688,6 +705,88 @@ int asi_source_fini(struct aylp_device *self)
 }
 
 
+// Take `key` into `choice` if it is one of the settings that pick a camera.
+static int camera_choice_param(struct camera_choice *choice, const char *key,
+	struct json_object *val)
+{
+	if (!strcmp(key, "camera_name"))
+		choice->name = json_object_get_string(val);
+	else if (!strcmp(key, "camera_serial"))
+		choice->serial = json_object_get_string(val);
+	else if (!strcmp(key, "camera_index"))
+		choice->index = json_object_get_int(val);
+	else
+		return 0;
+	return 1;
+}
+
+
+static int camera_chosen(const struct camera_choice *choice)
+{
+	return choice->name || choice->serial || choice->index >= 0;
+}
+
+
+// Read ASI_CAMERA_FILE into `choice`, whose strings live as long as the
+// returned object. Returns null, having said why, if it picks no camera.
+static struct json_object *load_camera_file(struct camera_choice *choice)
+{
+	if (access(ASI_CAMERA_FILE, F_OK)) {
+		log_error("Choose a camera. Run:\n"
+			"    bash %s/choose_camera.sh\n"
+			"to create %s (not tracked by git).\n"
+			"Run it again to change cameras.",
+			AYLP_SOURCE_DIR, ASI_CAMERA_FILE);
+		return 0;
+	}
+	struct json_object *file = json_object_from_file(ASI_CAMERA_FILE);
+	if (file && json_object_is_type(file, json_type_object)) {
+		json_object_object_foreach(file, key, val) {
+			if (key[0] == '_') continue;
+			if (!camera_choice_param(choice, key, val))
+				log_warn("%s: unknown setting \"%s\"",
+					ASI_CAMERA_FILE, key);
+		}
+		if (camera_chosen(choice)) {
+			log_info("camera chosen by %s", ASI_CAMERA_FILE);
+			return file;
+		}
+	}
+	log_error("%s does not choose a camera. Run bash %s/choose_camera.sh",
+		ASI_CAMERA_FILE, AYLP_SOURCE_DIR);
+	if (file) json_object_put(file);
+	return 0;
+}
+
+
+// Whether connected camera `i` is the chosen one. Reading a serial number
+// means opening the camera, so that only happens to ones the name allows.
+static int camera_matches(const struct camera_choice *choice, int i,
+	const ASI_CAMERA_INFO *info)
+{
+	if (choice->index >= 0) return i == choice->index;
+	if (choice->name && !strstr(info->Name, choice->name)) return 0;
+	if (!choice->serial) return 1;
+
+	ASI_SN sn;
+	char serial[2 * sizeof(sn.id) + 1];
+	ASI_ERROR_CODE err = ASIOpenCamera(info->CameraID);
+	if (err == ASI_SUCCESS) {
+		err = ASIGetSerialNumber(info->CameraID, &sn);
+		ASICloseCamera(info->CameraID);
+	}
+	if (err != ASI_SUCCESS) {
+		log_warn("Can't read the serial number of camera [%d] (%d)",
+			i, err);
+		return 0;
+	}
+	for (size_t b = 0; b < sizeof(sn.id); b++)
+		snprintf(serial + 2 * b, 3, "%02x", sn.id[b]);
+	log_info("  [%d] has serial number %s", i, serial);
+	return !strcmp(serial, choice->serial);
+}
+
+
 int asi_source_init(struct aylp_device *self)
 {
 	self->proc = &asi_source_proc;
@@ -697,8 +796,7 @@ int asi_source_init(struct aylp_device *self)
 	data->camera_id = -1;
 
 	// parameter defaults
-	const char *camera_name = "ASI290MM";
-	int camera_index = -1;   // <0 = select by camera_name substring
+	struct camera_choice choice = { .index = -1 };
 	int width     = 256;
 	int height    = 256;
 	int start_x   = -1;   // <0 → center on sensor (the no-beam fallback)
@@ -726,10 +824,8 @@ int asi_source_init(struct aylp_device *self)
 			&& !strcmp(json_object_get_string(val), "auto");
 		if (key[0] == '_') {
 			// comment key
-		} else if (!strcmp(key, "camera_name")) {
-			camera_name = json_object_get_string(val);
-		} else if (!strcmp(key, "camera_index")) {
-			camera_index = json_object_get_int(val);
+		} else if (camera_choice_param(&choice, key, val)) {
+			// which camera to open
 		} else if (!strcmp(key, "width")) {
 			if (is_auto) auto_width = 1;
 			else width = json_object_get_int(val);
@@ -813,58 +909,48 @@ int asi_source_init(struct aylp_device *self)
 		return -1;
 	}
 
-	// find camera by name substring
-	int n_cams = ASIGetNumOfConnectedCameras();
-	if (n_cams <= 0) {
-		log_error("No ASI cameras found");
-		return -1;
+	// find the chosen camera
+	struct json_object *camera_file = 0;
+	if (!camera_chosen(&choice)) {
+		camera_file = load_camera_file(&choice);
+		if (!camera_file) return -1;
 	}
+	int n_cams = ASIGetNumOfConnectedCameras();
 	log_info("Found %d ASI camera(s)", n_cams);
 
 	long sensor_w = 0, sensor_h = 0;
+	int n_match = 0;
 	for (int i = 0; i < n_cams; i++) {
 		ASI_CAMERA_INFO info;
 		ASIGetCameraProperty(&info, i);
 		log_info("  [%d] %s (ID %d, %ldx%ld)",
 			i, info.Name, info.CameraID, info.MaxWidth, info.MaxHeight
 		);
-		// An explicit index beats the name: two cameras of the same
-		// model share a name, so the substring cannot separate them.
-		int match = camera_index >= 0
-			? i == camera_index
-			: strstr(info.Name, camera_name) != NULL;
-		if (data->camera_id < 0 && match) {
+		if (camera_matches(&choice, i, &info) && !n_match++) {
 			data->camera_id = info.CameraID;
 			sensor_w = info.MaxWidth;
 			sensor_h = info.MaxHeight;
 		}
 	}
-	if (data->camera_id < 0) {
-		if (camera_index >= 0)
-			log_error("camera_index %d is out of range; %d "
-				"camera(s) are connected", camera_index, n_cams);
-		else
-			log_error("No camera matching \"%s\" found", camera_name);
-		return -1;
+	if (!n_match) {
+		log_error("The chosen camera is not among the %d connected "
+			"(name \"%s\", serial %s, index %d). Connect it, or "
+			"choose another with bash %s/choose_camera.sh", n_cams,
+			choice.name ? choice.name : "any",
+			choice.serial ? choice.serial : "any",
+			choice.index, AYLP_SOURCE_DIR);
+	} else if (n_match > 1) {
+		// Picking the first match is arbitrary: on a two-camera rig it
+		// is a coin flip whether the beam is on the one that got opened.
+		log_warn("asi_source: %d connected cameras match \"%s\"; "
+			"opening ID %d, the first. Run bash %s/choose_camera.sh "
+			"to choose deliberately -- a dark frame here usually "
+			"means the beam is on the other one.", n_match,
+			choice.name ? choice.name : "any",
+			data->camera_id, AYLP_SOURCE_DIR);
 	}
-	if (camera_index < 0) {
-		// Warn when the name was ambiguous: picking the first match is
-		// arbitrary, and on a two-camera rig it is a coin flip whether
-		// the beam is on the one that got opened.
-		int n_match = 0;
-		for (int i = 0; i < n_cams; i++) {
-			ASI_CAMERA_INFO info;
-			ASIGetCameraProperty(&info, i);
-			if (strstr(info.Name, camera_name)) n_match++;
-		}
-		if (n_match > 1)
-			log_warn("asi_source: \"%s\" matches %d connected "
-				"cameras; opening ID %d, the first. Set "
-				"\"camera_index\" to choose deliberately -- a "
-				"dark frame here usually means the beam is on "
-				"the other one.", camera_name, n_match,
-				data->camera_id);
-	}
+	if (camera_file) json_object_put(camera_file);
+	if (!n_match) return -1;
 
 	ASI_ERROR_CODE err;
 	err = ASIOpenCamera(data->camera_id);

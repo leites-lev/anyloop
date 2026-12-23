@@ -15,7 +15,6 @@
 		{
 			"uri": "file:/home/fsl/anyloop_levfork/anyloop/build/asi_source.so",
 			"params": {
-				"camera_name": "ASI290MM",
 				"width": 1936,
 				"height": 1096,
 				"start_x": 0,
@@ -52,7 +51,6 @@
 				"delay_ns": 1000,
 				"backend": "mmio",
 				"link": "spi",
-				"pci": "0000:06:00.2",
 				"channel": [0, 1],
 				"index": [0, 1],
 				"scale": [-10, 10],

@@ -106,10 +106,16 @@ typedef struct {
 } ASI_CONTROL_CAPS;
 
 int            ASIGetNumOfConnectedCameras(void);
+typedef struct {
+	unsigned char id[8];
+} ASI_SN;
+
 ASI_ERROR_CODE ASIGetCameraProperty(ASI_CAMERA_INFO *pASICameraInfo, int iCameraIndex);
 ASI_ERROR_CODE ASIOpenCamera(int iCameraID);
 ASI_ERROR_CODE ASIInitCamera(int iCameraID);
 ASI_ERROR_CODE ASICloseCamera(int iCameraID);
+// The camera must be open. ASI_ERROR_GENERAL_ERROR = it has no serial number.
+ASI_ERROR_CODE ASIGetSerialNumber(int iCameraID, ASI_SN *pSN);
 ASI_ERROR_CODE ASISetROIFormat(int iCameraID, int iWidth, int iHeight, int iBin, ASI_IMG_TYPE Img_type);
 ASI_ERROR_CODE ASISetStartPos(int iCameraID, int iStartX, int iStartY);
 ASI_ERROR_CODE ASISetControlValue(int iCameraID, ASI_CONTROL_TYPE ControlType, long lValue, ASI_BOOL bAuto);

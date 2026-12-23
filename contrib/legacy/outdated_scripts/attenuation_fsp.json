@@ -18,7 +18,6 @@
     {
       "uri": "file:/home/fsl/anyloop_levfork/anyloop/build/asi_source.so",
       "params": {
-        "camera_name": "ASI290MM",
         "width": 32,
         "height": 32,
         "start_x": 1840,

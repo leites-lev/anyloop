@@ -31,7 +31,6 @@
 		{
 			"uri": "file:/home/fsl/anyloop_levfork/anyloop/build/asi_source.so",
 			"params": {
-				"camera_name": "ASI290MM",
 				"width": 384,
 				"height": 384,
 				"_roi_2026_08_07_reprobe2": "REPROBED AGAIN 2026-08-07 19:42 -- the bench is still being worked on and the beam has moved and changed since the 19:20 probe: full-sensor position (446,1115) -> (436,1107), and sigma 5.21 -> 9.33 px (10.12 y / 8.54 x), i.e. back out of focus. start 1076/404 lands it at in-frame (32.2, 31.3) against the 31.5 centre. Gates re-derived to match: sigma_init 9.33, sigma_min/max at 0.3x/4x. SOURCE STATE AT THIS PROBE: 24.8% of frames are dark and saturation reaches 24% of pixels at gain 0 (gain cannot go lower; exposure is not available as a lever because 400 us sets fs 2310 and the delay in FRAMES). The dark frames are a REGULAR ~46 Hz CHOP: 119 streaks in 2.6 s, every one of them 13 frames (6 ms) long. That is well under reacquire_after 300, so they route to fit_com's hold path rather than tripping BEAM_LOST -- but a quarter of all frames carry a held error sample, which the loop will feel.",
@@ -232,7 +231,6 @@
 			"uri": "anyloop:parport_dac",
 			"params": {
 				"delay_ns": 1000,
-				"pci": "0000:06:00.2",
 				"backend": "mmio",
 				"link": "spi",
 				"channel": [0, 1],

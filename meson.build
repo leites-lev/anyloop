@@ -15,6 +15,12 @@ deps = [
 	c.find_library('dl')
 ]
 
+# parport_dac looks here for dac.json (see choose_dac.sh), and names this path
+# when it is missing
+add_project_arguments(
+	'-DAYLP_SOURCE_DIR="@0@"'.format(meson.current_source_dir()),
+	language: 'c')
+
 project_source_files = [
 	'libaylp/anyloop.c',
 	'libaylp/logging.c',

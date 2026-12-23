@@ -75,7 +75,6 @@
    "uri": "anyloop:parport_dac",
    "params": {
     "backend": "mmio",
-    "pci": "0000:06:00.2",
     "link": "spi",
 	"channel": [0, 1],
 	"index":   [0, 0],
