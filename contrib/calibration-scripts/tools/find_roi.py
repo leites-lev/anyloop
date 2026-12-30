@@ -161,6 +161,9 @@ def capture(exposure, gain=None, camera=None, sensor=None, index=None,
         params["camera_index"] = index
     if sensor is not None:
         params["width"], params["height"] = sensor
+        # A large sensor over USB 2 needs over half a second for one full frame,
+        # which the driver would take for a stalled camera.
+        params["stall_timeout_ms"] = 10000
         # a full-sensor probe must not inherit a crop from the config it was
         # last used with; asi_source auto-centres when these are absent
         params.pop("start_x", None)
@@ -394,6 +397,28 @@ def box_mean(img, size):
             - total[size:, :-size] + total[:-size, :-size]) / size**2
 
 
+def without_stripes(img, span=512):
+    """Remove horizontal stripes, which room lights make on a rolling shutter.
+
+    A lamp that flickers lights some rows and not others, evenly along each row.
+    So subtract from every pixel the median of its stretch of the row. A beam is
+    much narrower than such a stretch and stays as it is.
+    """
+    level = float(np.median(img))
+    width = img.shape[1]
+    if width < 2 * span:
+        return img - np.median(img, axis=1, keepdims=True) + level
+    count = width // span
+    edges = np.linspace(0, width, count + 1).astype(int)
+    medians = np.stack([np.median(img[:, a:b], axis=1)
+                        for a, b in zip(edges[:-1], edges[1:])], axis=1)
+    # Straight lines between the stretches, so that no steps are left.
+    place = (np.arange(width) + 0.5) * count / width - 0.5
+    left = np.clip(np.floor(place).astype(int), 0, count - 2)
+    part = np.clip(place - left, 0, 1)
+    return img - (medians[:, left] * (1 - part) + medians[:, left + 1] * part) + level
+
+
 def whole_beam(img, reach=300):
     """The beam as a whole: (x, y, half_width, half_height, found), or found
     with found["valid"] False.
@@ -404,6 +429,7 @@ def whole_beam(img, reach=300):
     This takes all the light around that spot. Half width and height are the
     distances from the centre that contain 99% of it.
     """
+    img = without_stripes(img)
     x, y, _, found = beam_com(img)
     if not found["valid"]:
         # The light of a speckled beam can be split so finely that no one spot
@@ -455,6 +481,10 @@ def whole_beam(img, reach=300):
         within = np.cumsum(profile[order]) / total
         result.append((centre, distance[order][np.searchsorted(within, 0.99)] + 1))
     (cx, half_width), (cy, half_height) = result
+    if max(half_width, half_height) > 0.95 * reach or half_width > 5 * half_height:
+        # It runs out of the search area, or it is the flat remainder of a stripe
+        # that without_stripes() could not follow. No beam looks like that.
+        return 0.0, 0.0, 0.0, 0.0, {**found, "valid": False}
     return (left + float(cx), top + float(cy), float(half_width), float(half_height),
             found)
 

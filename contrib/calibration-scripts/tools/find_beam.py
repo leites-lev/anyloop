@@ -108,7 +108,7 @@ class Bench:
         config = json.loads(Path(find_roi.PROBE_CFG).read_text())
         camera = find_roi.asi_stage(config)
         camera["params"].update(width=width, height=height, exposure=self.exposure,
-                                gain=self.gain)
+                                gain=self.gain, stall_timeout_ms=10000)
         dac = host.park_config([limit, limit])["pipeline"][1]
         dac["params"].update(index=[0, 1], scale=[limit, limit], offset=[0, 0])
         log = anyloop({"pipeline": [camera, {
