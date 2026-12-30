@@ -282,6 +282,7 @@ def place(args):
     result = {"volts": [float(value) for value in volts], "frame": int(frame),
               "beam": {"x": float(beam["at"][1]), "y": float(beam["at"][0])},
               "half_size": {"x": float(beam["half"][1]), "y": float(beam["half"][0])},
+              "sensor": [int(value) for value in bench.sensor],
               "pixels_per_volt": movement.round(3).tolist()}
     args.output.write_text(json.dumps(result, indent="\t") + "\n")
     host.give_back(args.output)

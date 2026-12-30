@@ -30,6 +30,12 @@ BEAMS = {"Continuous, always on  (DC, 0.2 ms exposure)": "dc",
          "1 Hz, 20% on  (set the beam to continuous first)": "1hz_20pct"}
 BOARDS = {"dual_dac81401": "2channel", "dac81404": "4channel"}
 
+AUTOMATIC = "Automatic"
+SAVED = "Use the saved delay (provisional)"
+DELAYS = {"Measure it": "", SAVED: "--saved-delay",
+          "Measure it, and save it for any size and exposure (provisional)": "--delay-model"}
+MINUTES = {"": "10", "--saved-delay": "3", "--delay-model": "25"}
+
 BLUE, DARK, PALE = "#0b5cad", "#083f78", "#cfe2f5"
 WHITE, GREY, LINE = "#ffffff", "#f0f0f0", "#d0d0d0"
 TEXT, MUTED, RED = "#1f1f1f", "#5f5f5f", "#b3261e"
@@ -94,6 +100,8 @@ class Wizard(tk.Tk):
         self.busy = False
         self.stop = None    # the file that stops the work in progress, if it can be
         self.calibrated = False
+        self.results = []    # what became of the provisional parts, if they were used
+        self.only = "--calibrate" in sys.argv    # opened by calibrate.sh --window
         self.choice = {}
         self.temp = tempfile.TemporaryDirectory(prefix="anyloop-setup-")
         logs = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "anyloop"
@@ -101,7 +109,7 @@ class Wizard(tk.Tk):
         self.log = logs / time.strftime("setup-%Y%m%d-%H%M%S.log")
         self.log.touch()
 
-        width, height = 760, 500
+        width, height = 760, 560
         x = (self.winfo_screenwidth() - width) // 2
         y = (self.winfo_screenheight() - height) // 3
         self.geometry(f"{width}x{height}+{max(x, 0)}+{max(y, 0)}")
@@ -135,7 +143,13 @@ class Wizard(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_cancel)
         self.bind("<Return>", lambda _: self.next.invoke())
         self.bind("<Escape>", lambda _: self.on_cancel())
-        self.welcome()
+        if self.only:
+            self.choice = {"card": read_json("pcie.json").get("pci", ""),
+                           "dac": BOARDS.get(read_json("dac.json").get("board"), "2channel"),
+                           "camera": read_json("camera.json").get("camera_serial", "")}
+            self.calibration()
+        else:
+            self.welcome()
 
     # ---- Page helpers ----
     def page(self, step, title, text, next_=None, back=None, next_text="Next >"):
@@ -163,7 +177,7 @@ class Wizard(tk.Tk):
         return label
 
     def on_cancel(self):
-        if self.finished:
+        if self.finished or self.only and not self.busy:
             self.destroy()
         elif self.stop:
             self.stop.touch()
@@ -285,24 +299,48 @@ class Wizard(tk.Tk):
                   "volt and the delay of the loop.", self.finish)
         missing = [name for name, value in (("PCIe card", self.choice["card"]),
                                             ("camera", self.choice["camera"])) if not value]
-        now = tk.BooleanVar(self, False)
-        ttk.Radiobutton(self.body, text="Later", variable=now, value=False,
-                        command=lambda: update()).pack(anchor="w")
-        ttk.Radiobutton(self.body, text="Calibrate now (this moves the mirror)", variable=now,
-                        value=True, command=lambda: update(),
-                        state="disabled" if missing else "normal").pack(anchor="w", pady=(4, 6))
-        form = ttk.Frame(self.body, padding=(24, 0, 0, 0))
+        saved = (ROOT / "delay_model.json").is_file()
+        mode = tk.StringVar(self, "later")
+        for value, label, able in (
+                ("later", "Close without calibrating" if self.only else "Later", True),
+                ("now", "Calibrate now (this moves the mirror)", not missing),
+                ("change", "Only change the frame size or exposure (nothing moves)", saved)):
+            ttk.Radiobutton(self.body, text=label, variable=mode, value=value,
+                            command=lambda: update(),
+                            state="normal" if able else "disabled").pack(anchor="w", pady=(0, 4))
+        form = ttk.Frame(self.body, padding=(24, 4, 0, 0))
         form.pack(fill="x")
-        row = ttk.Frame(form)
-        row.pack(fill="x", pady=(0, 8))
-        ttk.Label(row, text="Beam").pack(side="left", padx=(0, 14))
-        beam = ttk.Combobox(row, state="readonly", values=list(BEAMS))
-        beam.bind("<<ComboboxSelected>>", lambda _: update())
-        beam.pack(side="left", fill="x", expand=True)
+        table = ttk.Frame(form)
+        table.pack(fill="x", pady=(0, 8))
+        table.columnconfigure(1, weight=1)
+        ttk.Label(table, text="Beam").grid(row=0, column=0, sticky="w", padx=(0, 14))
+        beam = ttk.Combobox(table, state="readonly", values=list(BEAMS))
+        beam.grid(row=0, column=1, sticky="ew")
+        ttk.Label(table, text="Delay").grid(row=1, column=0, sticky="w", padx=(0, 14))
+        delay = ttk.Combobox(table, state="readonly",
+                             values=[name for name in DELAYS if saved or name != SAVED])
+        delay.current(0)
+        delay.grid(row=1, column=1, sticky="ew", pady=6)
+        ttk.Label(table, text="Frame size").grid(row=2, column=0, sticky="w", padx=(0, 14))
+        row = ttk.Frame(table)
+        row.grid(row=2, column=1, sticky="w")
+        frame = ttk.Combobox(row, width=10, values=[AUTOMATIC, "64", "96", "128", "192", "256",
+                                                    "384"])
+        frame.pack(side="left")
+        ttk.Label(row, text="px      Exposure").pack(side="left", padx=(6, 10))
+        exposure = ttk.Combobox(row, width=10, values=[AUTOMATIC, "50", "100", "200", "400",
+                                                       "1000", "2000"])
+        exposure.pack(side="left")
+        ttk.Label(row, text="\u00b5s").pack(side="left", padx=(6, 0))
+        for box in (beam, delay, frame, exposure):
+            box.bind("<<ComboboxSelected>>", lambda _: update())
+        for box in (frame, exposure):
+            box.set(AUTOMATIC)
+            box.bind("<KeyRelease>", lambda _: update())
         center = tk.BooleanVar(self, False)
         ttk.Checkbutton(form, text="Search for the beam (if it is off the camera, or cut off by "
                         "its edge)", variable=center, command=lambda: search()).pack(
-            anchor="w", pady=(0, 8))
+            anchor="w", pady=(0, 6))
         checks = []
         for text in ("I have checked the DAC voltages.",
                      "The laser is on.",
@@ -310,48 +348,101 @@ class Wizard(tk.Tk):
             checks.append(tk.BooleanVar(self, False))
             ttk.Checkbutton(form, text=text, variable=checks[-1],
                             command=lambda: update()).pack(anchor="w", pady=2)
-        if missing:
-            note = f"To calibrate now, setup needs a {' and a '.join(missing)}."
-        else:
-            note = ("Takes about 10 minutes. You can stop it at any time, and it "
-                    "always parks the mirror at 0 V at the end.")
-        self.text(note, "Muted.TLabel", (10, 0))
+        note = self.text("", "Muted.TLabel", (8, 0))
         widgets = [box for box in form.winfo_children() if isinstance(box, ttk.Checkbutton)]
 
+        def number(box, least, multiple=1):
+            """The number in a box, None for automatic, or False if it is not usable."""
+            value = box.get().strip()
+            if value in ("", AUTOMATIC):
+                return None
+            return (int(value) if value.isdecimal() and int(value) >= least
+                    and int(value) % multiple == 0 else False)
+
+        def sizes():
+            return number(frame, 32, 8), number(exposure, 32)
+
         def start():
-            self.calibrate(BEAMS[beam.get()], center.get())
+            options = []
+            if mode.get() == "change":
+                options.append("--change")
+            elif DELAYS[delay.get()]:
+                options.append(DELAYS[delay.get()])
+            if options:
+                for name, value in zip(("--frame", "--exposure"), sizes()):
+                    options += [name, str(value)] if value else []
+            if center.get() and mode.get() == "now":
+                options.append("--center")
+            self.calibrate(BEAMS[beam.get()], options)
 
         def search():
             checks[-1].set(False)    # the distance changed, so ask again
             update()
 
         def update():
-            beam.configure(state="readonly" if now.get() else "disabled")
+            now, change = mode.get() == "now", mode.get() == "change"
+            formula = change or now and DELAYS[delay.get()]
+            beam.configure(state="readonly" if now or change else "disabled")
+            delay.configure(state="readonly" if now else "disabled")
+            for box in (frame, exposure):
+                box.configure(state="normal" if formula else "disabled")
             widgets[-1].configure(text="It is safe for the mirror to move, up to " + (
                 "10 V each way." if center.get() else "1 V each way."))
             for box in widgets:
-                box.configure(state="normal" if now.get() else "disabled")
-            ready = not now.get() or (beam.get() and all(check.get() for check in checks))
-            self.next.configure(text="Start" if now.get() else "Next >",
-                                command=start if now.get() else self.finish,
-                                state="normal" if ready else "disabled")
-        self.calibration_form = (now, beam, checks, update, center)
+                box.configure(state="normal" if now else "disabled")
+            ready = bool(beam.get()) and (change or all(check.get() for check in checks))
+            if missing:
+                about = f"To calibrate now, setup needs a {' and a '.join(missing)}."
+            elif formula and False in sizes():
+                ready = False
+                about = ("The frame size must be a multiple of 8 and at least 32, and the "
+                         "exposure a whole number of at least 32.")
+            elif change:
+                ready = ready and any(sizes())
+                about = ("Provisional. Keeps the measured gain and calculates the delay. The "
+                         "beam must have been calibrated before.")
+            else:
+                about = (f"Takes about {MINUTES[DELAYS[delay.get()]]} minutes. You can stop it "
+                         "at any time, and it always parks the mirror at 0 V at the end.")
+            note.configure(text=about)
+            work = now or change
+            self.next.configure(text="Start" if work else "Close" if self.only else "Next >",
+                                command=start if work else self.destroy if self.only
+                                else self.finish,
+                                state="normal" if ready or not work else "disabled")
+        self.calibration_form = {"mode": mode, "beam": beam, "delay": delay, "frame": frame,
+                                 "exposure": exposure, "center": center, "checks": checks,
+                                 "update": update}
         update()
 
-    def calibrate(self, beam, center=False):
-        self.stop = Path(self.temp.name) / "stop"
-        self.stop.unlink(missing_ok=True)
+    def calibrate(self, beam, options):
+        change = self.changed = "--change" in options
+        self.stop = None if change else Path(self.temp.name) / "stop"
+        if self.stop:
+            self.stop.unlink(missing_ok=True)
+        start = self.log.stat().st_size
 
         def done():
             self.stop = None
             self.calibrated = True
+            with open(self.log, encoding="utf-8", errors="replace") as log:
+                log.seek(start)
+                # what became of the provisional parts
+                self.results = re.findall(r"^\[(?:delay model|size|saved)\] ((?:NOT |PROVISIONAL, "
+                                          r"saved|.* PROVISIONAL delay ).*)", log.read(), re.M)
             self.finish()
-        self.work(4, "Calibrating", ["--calibrate", beam, "--wizard", str(self.stop)]
-                  + (["--center"] if center else []),
-                  done, self.calibration)
+        self.work(4, "Changing" if change else "Calibrating",
+                  ["--calibrate", beam, *options]
+                  + (["--wizard", str(self.stop)] if self.stop else []), done, self.calibration)
 
     def finish(self):
         self.finished = True
+        if self.only:
+            self.page(5, "Finished", "" if self.changed else f"The report is in {ROOT}. Check it "
+                      "before you steer.", self.destroy, next_text="Close")
+            for result in self.results:
+                self.text(result, pady=(0, 6))
+            return
         self.page(5, "Setup is complete", "Anyloop was built and passed its tests.",
                   self.close, next_text="Finish")
         self.back.configure(state="disabled")
@@ -364,6 +455,8 @@ class Wizard(tk.Tk):
                 self.text(line, "Error.TLabel", (8, 0))
         self.text(f"Calibration:  {'done' if self.calibrated else 'not done yet, so steering is off'}",
                   pady=(0, 3))
+        for result in self.results:
+            self.text(f"Delay:  {result}", pady=(0, 3))
         self.text("Before you steer", "Bold.TLabel", (14, 4))
         if self.calibrated:
             self.text("The report is in " + str(ROOT) + ". Check it before you steer, and "
@@ -385,9 +478,11 @@ class Wizard(tk.Tk):
 
     def failed(self, step, reason, retry):
         calibrating = step == 4
-        self.page(step, "Calibration did not finish" if calibrating else "Setup could not finish",
+        change = calibrating and self.changed
+        self.page(step, "Nothing was changed" if change else
+                  "Calibration did not finish" if calibrating else "Setup could not finish",
                   "", retry, next_text="Try again")
-        if calibrating:
+        if calibrating and not change:
             self.text("Anyloop is installed. Only the calibration is missing, and you can "
                       "also do it later.", pady=(12, 0))
         self.text(reason, "Error.TLabel", (12, 12))
@@ -472,7 +567,7 @@ class Wizard(tk.Tk):
             reader.close()
             self.busy = False
             # calibrate.sh gives its reason on the last line
-            reason = state["reason"] or (state["last"] if self.stop else "")
+            reason = state["reason"] or (state["last"] if step == 4 else "")
             self.stop = None
             if code == 0:
                 done()

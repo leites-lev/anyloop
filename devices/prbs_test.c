@@ -335,12 +335,21 @@ static int pt_correlate(struct aylp_prbs_test_data *data, const double *r,
 
 /** Group delay from the slope of the cross-spectrum's phase, weighted by
  * cross-spectral magnitude, over [phase_f_lo, phase_f_hi]. Same estimator and
- * same band as bode_plot's fit_tau_ms, so the two are directly comparable. */
+ * same band as bode_plot's fit_tau_ms, so the two are directly comparable,
+ * unless the loop is slow. A delay between two whole frames is a blend of two
+ * samples, and the phase of a blend is only proportional to frequency well below
+ * half the frame rate: towards it the phase leans to the nearer whole frame. With
+ * phase_f_hi 200 that misread the delay by up to 0.28 frames at 241 Hz. So the fit
+ * never goes above a sixth of the frame rate, and when that limits it the line is
+ * held to zero phase at zero frequency, which a delay has. The error is then about
+ * 0.01 frames. */
 static void pt_phase_slope(struct aylp_prbs_test_data *data, double sign)
 {
 	size_t nfft = 1;
 	while (nfft < data->win) nfft <<= 1;
 	if (!(data->fs > 0.0)) return;
+	bool slow = data->phase_f_hi > data->fs / 6.0;
+	data->phase_f_top = slow ? data->fs / 6.0 : data->phase_f_hi;
 
 	double *cf = xcalloc(nfft, sizeof *cf);
 	double *rf = xcalloc(nfft, sizeof *rf);
@@ -367,7 +376,7 @@ static void pt_phase_slope(struct aylp_prbs_test_data *data, double sign)
 	double *w_ = xmalloc((nfft/2) * sizeof *w_);
 	for (size_t k = 1; k < nfft/2; k++) {
 		double f = k * data->fs / nfft;
-		if (f < data->phase_f_lo || f > data->phase_f_hi) continue;
+		if (f < data->phase_f_lo || f > data->phase_f_top) continue;
 		if (data->phase_notch_hz > 0.0 &&
 			data->phase_notch_width_hz > 0.0) {
 			double harmonic = round(f / data->phase_notch_hz);
@@ -398,6 +407,10 @@ static void pt_phase_slope(struct aylp_prbs_test_data *data, double sign)
 	if (n >= 4 && fabs(den) > 0.0) {
 		double slope = (sw*swfp - swf*swp) / den;
 		double icept = (swf2*swp - swf*swfp) / den;
+		if (slow) {
+			slope = swfp / swf2;
+			icept = 0.0;
+		}
 		// phi = -2 pi f tau, so tau is -slope / 2 pi
 		data->tau_phase_ms = -1e3 * slope / (2.0*M_PI);
 		double ss = 0.0;
@@ -469,7 +482,7 @@ static int pt_write_dat(struct aylp_prbs_test_data *data, const char *path,
 				"%G-%G Hz (%zu bins, residual %.2f deg)\n",
 				data->tau_phase_ms,
 				dt_ms > 0.0 ? data->tau_phase_ms/dt_ms : 0.0,
-				data->phase_f_lo, data->phase_f_hi,
+				data->phase_f_lo, data->phase_f_top,
 				data->phase_n, data->phase_resid_deg);
 		fprintf(f, "# per_burst onset %.3f +/- %.3f fr  peak %.3f "
 			"+/- %.3f fr (median +/- MAD over %zu of %zu bursts)\n",
@@ -822,7 +835,7 @@ static void pt_analyze(struct aylp_prbs_test_data *data)
 			"is the bode_plot-comparable number, and the one for "
 			"an fsp delay/delay_frac pair", data->tau_phase_ms,
 			dt_ms > 0.0 ? data->tau_phase_ms/dt_ms : 0.0,
-			data->phase_f_lo, data->phase_f_hi, data->phase_n,
+			data->phase_f_lo, data->phase_f_top, data->phase_n,
 			data->phase_resid_deg);
 	log_info("prbs_test: per-burst scatter: onset %.3f +/- %.3f fr, peak "
 		"%.3f +/- %.3f fr (median +/- MAD over %zu of %zu bursts)",

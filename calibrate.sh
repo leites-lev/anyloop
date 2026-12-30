@@ -9,6 +9,18 @@
 # for the beam with the mirror, and steering then starts at the voltage it found.
 # Without it steering starts at 0 V, and the loop itself corrects a small offset.
 #
+#
+# PROVISIONAL, tried only on a simulated bench:
+#   --delay-model    also find the formula for the delay at any frame size and exposure,
+#                    and save it. About 15 minutes more
+#   --saved-delay    use that formula instead of the delay tests. Much quicker
+#   --frame PIXELS, --exposure MICROSECONDS
+#                    with either of those: steer with this size or exposure instead
+#   --change         only change the --frame or --exposure of a calibrated beam, with the
+#                    delay from the formula. Nothing moves
+#
+# --window opens the calibration page of the setup window instead of asking here.
+#
 # It picks the frame size that contains the beam, measures how far the mirror
 # moves per volt and the delay of the loop, and saves all of it to the steering
 # profiles. Ctrl-C stops it. It parks the mirror at 0 V at the end, even if it is
@@ -17,12 +29,16 @@ set -euo pipefail
 cd "$(dirname "$0")"
 profiles=contrib/steering/configurations/support
 
-beam='' center=() stop=''
+beam='' extra=() center='' change='' stop=''
 while (($#)); do
   case $1 in
-    --center) center=(--center) ;;
+    --center) center=yes; extra+=(--center) ;;
+    --delay-model|--saved-delay) extra+=("$1") ;;
+    --frame|--exposure) extra+=("$1" "${2:?needs a number}"); shift ;;
+    --change) change=yes ;;
+    --window) exec python3 [Ss]etup/setup_wizard.py --calibrate ;;
     --wizard) stop=$2; shift ;;    # the setup wizard has already asked
-    -*) echo 'Usage: bash calibrate.sh [BEAM] [--center]' >&2; exit 1 ;;
+    -*) echo 'Usage: bash calibrate.sh [BEAM] [--center], or see the top of calibrate.sh' >&2; exit 1 ;;
     *) beam=$1 ;;
   esac
   shift
@@ -37,12 +53,16 @@ for file in dac pcie camera; do
   [[ -f $file.json ]] || { echo "First run: bash choose_$file.sh" >&2; exit 1; }
 done
 
-options=("${center[@]}")
+if [[ -n $change ]]; then
+  exec python3 contrib/calibration-scripts/tools/calculate_delay.py "$beam" "${extra[@]}" --write
+fi
+
+options=("${extra[@]}")
 if [[ -n $stop ]]; then
   options+=(--progress --stop-file "$stop")
   ask=(-A)
 else
-  if ((${#center[@]})); then reach='up to 10 V while it searches for the beam'
+  if [[ -n $center ]]; then reach='up to 10 V while it searches for the beam'
   else reach='up to 1 V each way'; fi
   echo "This moves the mirror, by $reach. Before you start:"
   echo '  - the DAC voltages have been checked'

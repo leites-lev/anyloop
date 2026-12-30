@@ -10,6 +10,7 @@ Nothing is saved to a steering profile until every measurement has passed.
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -22,6 +23,7 @@ import re
 import statistics
 
 sys.dont_write_bytecode = True    # these run as root; leave no root-owned cache
+import delay_model    # noqa: E402
 import host    # noqa: E402
 
 
@@ -88,6 +90,21 @@ class Runner:
             raise SystemExit(f"this step failed (code {process.returncode}): "
                              f"{' '.join(map(str, command))}")
         return process.returncode
+
+    def anyloop_work(self, command):
+        """Run anyloop, and return the milliseconds that it works on one frame: the
+        stages after the camera, without an added wait. anyloop -p reports them."""
+        log = host.STAGING / "stage_times.log"
+        try:
+            with log.open("w", encoding="utf-8") as stream:
+                self.anyloop(command, stdout=stream, stderr=subprocess.STDOUT)
+        finally:
+            text = log.read_text(encoding="utf-8", errors="replace")
+            print(text, end="", flush=True)
+            log.unlink()
+        # A config is run as a copy, whose stages can have other names in the plugin.
+        stages = re.findall(r"(\w+)(?:\.so)? *\| *([0-9.]+) ms \|", text)
+        return sum(float(mean) for name, mean in stages if name not in ("asi_source", "delay"))
 
     def anyloop(self, command, **options):
         """Run anyloop on the config at the end of the command."""
@@ -454,6 +471,225 @@ def test_variant(config_path, pdf_path, amplitude=None):
     return Path(name)
 
 
+def variant_pdf(pdf, amplitude):
+    """The report of a delay test at one of its amplitudes."""
+    tag = ("m" if amplitude < 0 else "") + f"{abs(amplitude):g}".replace(".", "p")
+    return pdf.with_name(f"{pdf.stem}_a{tag}{pdf.suffix}")
+
+
+def run_test(runner, command, config, pdf, amplitude, label, temporary_configs, timed=False):
+    """Run one drive test.
+
+    anyloop writes the report only if the result passes its own quality checks. A
+    vibrating beam can spoil one delay test, so repeat it with a stronger signal
+    before giving up.
+    Returns what anyloop_work() found, or a falsy value if there was no clear result.
+    """
+    for strength in ((1, 1.5, 2) if amplitude is not None else (1,)):
+        if strength > 1:
+            print(f"[{label}] the result was not clear enough; repeating "
+                  f"at {strength * amplitude:g} V", flush=True)
+            temporary_configs.append(test_variant(config, pdf, strength * amplitude))
+            command = [*command[:-1], str(temporary_configs[-1])]
+        before = pdf.stat().st_mtime_ns if pdf.exists() else None
+        work = runner.anyloop_work(command) if timed else runner.anyloop(command)
+        if pdf.is_file() and pdf.stat().st_mtime_ns != before:
+            return work if timed else True
+    return None
+
+
+def formula_settings(config):
+    """The settings, apart from size and exposure, that a saved delay depends on."""
+    camera = camera_device(config).get("params", {})
+    return {"bandwidth": camera.get("bandwidth"), "high_speed": camera.get("high_speed"),
+            "tracker": tracker_device(config)["uri"]}
+
+
+def measure_delay_model(runner, command, roi_script, runs, placement, known):
+    """PROVISIONAL: find the formula for the delay at any size and exposure, and save it.
+
+    runs is {"x": run, "y": run} from the manifest, and known holds what the
+    calibration has just measured. The test configs themselves are not changed.
+    """
+    configs = {axis: json.loads(root_path(run["config"]).read_text(encoding="utf-8"))
+               for axis, run in runs.items()}
+    camera = camera_device(configs["x"])["params"]
+    first, exposure, gain = placement["frame"], camera["exposure"], camera["gain"]
+    largest = min(2 * first, min(placement["sensor"]) // 32 * 32)
+    if largest < 1.4 * first:
+        raise SystemExit(f"a {first} px frame leaves no room on this camera for a larger one")
+    if exposure / 1000 > delay_model.ROW_LIMITED * known[0]["frame_ms"]:
+        raise SystemExit(f"the {exposure:g} us exposure slows the camera. Use a shorter one")
+    amplitude = {axis: max(run["prbs_amplitudes"], key=abs) for axis, run in runs.items()}
+    # The smallest frame in which the beam can still move as far as a test moves it.
+    travel = max(abs(value) for row in placement["pixels_per_volt"] for value in row)
+    small = max(64, 16 * math.ceil((max(placement["half_size"].values()) + 5 + travel
+                                    * 1.3 * max(map(abs, amplitude.values()))) / 8))
+    # Another exposure, as bright as this one.
+    other = next((value for value in (2 * exposure, exposure // 2)
+                  if value / 1000 < delay_model.ROW_LIMITED * known[0]["frame_ms"]
+                  and 0 <= delay_model.gain_for(gain, exposure, value) <= 250), None)
+    path, pdf = host.STAGING / "delay_model.json", host.STAGING / "delay_model_test.pdf"
+    done = 0
+
+    def measure(axis, frame, exposure_us, wait_ms):
+        nonlocal done
+        label = f"{axis} delay at {frame} px, {exposure_us:g} us, wait {wait_ms:.2f} ms"
+        runner.step(min(98, 58 + 2 * done), f"Measuring (provisional): {label}")
+        done += 1
+        config = json.loads(json.dumps(configs[axis]))
+        camera_device(config)["params"].update(
+            width=frame, height=frame, exposure=exposure_us,
+            gain=delay_model.gain_for(gain, exposure, exposure_us))
+        for device in config["pipeline"]:
+            if device.get("uri") == "anyloop:prbs_test":
+                device["params"].update(n_bursts=16, warmup=5.0)
+        if frame * frame > 65000:    # too large for the live viewer: one UDP message
+            tracker = config["pipeline"].index(tracker_device(config))
+            config["pipeline"] = [
+                device for index, device in enumerate(config["pipeline"])
+                if index > tracker or device.get("uri") != "anyloop:udp_sink"]
+        dac = next(index for index, device in enumerate(config["pipeline"])
+                   if device.get("uri") == "anyloop:parport_dac")
+        config["pipeline"].insert(dac, {"uri": "anyloop:delay",
+                                        "params": {"ns": round(wait_ms * 1e6)}})
+        path.write_text(json.dumps(config, indent="\t") + "\n", encoding="utf-8")
+        # Recentre the crop first, as the calibration does.
+        runner.anyloop([*command, str(host.write_park(placement["volts"]))])
+        runner.run([sys.executable, str(roi_script), "--settle", "0", "--write",
+                    "--exposure", str(exposure), "--gain", str(gain), "--config", str(path)])
+        temporary = [test_variant(path, pdf, amplitude[axis])]
+        try:
+            work = run_test(runner, [*command, str(temporary[0])], path, pdf,
+                            amplitude[axis], label, temporary, timed=True)
+        finally:
+            for config_path in temporary:
+                config_path.unlink(missing_ok=True)
+        if not work:
+            raise SystemExit(f"{label}: no clear result")
+        delay, rate = read_prbs_delay(pdf)
+        expected = rates.setdefault(frame, rate)
+        if abs(rate / expected - 1) > 0.03:
+            print(f"[delay model] {wait_ms:.2f} ms is too long a wait for this loop", flush=True)
+            return None
+        return {"axis": axis, "frame": frame, "exposure_us": exposure_us, "wait_ms": wait_ms,
+                "work_ms": round(work, 4), "frame_ms": 1000 / rate, "delay": delay}
+
+    rates = {first: 1000 / known[0]["frame_ms"]}
+    try:
+        model = delay_model.learn(
+            measure, [{**point, "exposure_us": exposure} for point in known], [first, largest],
+            small if small <= 0.8 * first else None, exposure, other,
+            say=lambda text: print(text, flush=True))
+    finally:
+        for leftover in (path, *host.STAGING.glob("delay_model_test*")):
+            leftover.unlink(missing_ok=True)
+    delay_model.PATH.write_text(json.dumps({
+        "status": delay_model.STATUS, "date": time.strftime("%Y-%m-%d %H:%M"),
+        "formula": "see contrib/calibration-scripts/tools/delay_model.py", **model,
+        "sensor": placement["sensor"], "bench": delay_model.bench(),
+        "settings": formula_settings(configs["x"]),
+    }, indent="\t") + "\n", encoding="utf-8")
+    host.give_back(delay_model.PATH)
+    print(f"[delay model] PROVISIONAL, saved to {delay_model.PATH.name}. It predicted all "
+          f"{len(model['checks'])} check tests", flush=True)
+
+
+def frame_time(frame, exposure, settings):
+    """Run only the camera, and time it. Nothing moves. Returns milliseconds."""
+    params = {"width": frame, "height": frame, "exposure": exposure, "gain": 0,
+              "die_on_stall": 0, "stall_timeout_ms": 10000,
+              **{key: settings[key] for key in ("bandwidth", "high_speed")
+                 if settings.get(key) is not None}}
+
+    def seconds(count):
+        config = host.write_temporary({"pipeline": [
+            {"uri": f"file:{host.DEVICES}/asi_source.so", "params": params},
+            {"uri": "anyloop:stop_after_count", "params": {"count": count}}]})
+        try:
+            started = time.monotonic()
+            subprocess.run([str(host.ANYLOOP), str(config)], cwd=ROOT, check=True, timeout=60,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return time.monotonic() - started
+        except (OSError, subprocess.SubprocessError):
+            raise SystemExit("the camera could not be timed at this size and exposure. Check "
+                             "that it is connected and that nothing else uses it") from None
+        finally:
+            config.unlink(missing_ok=True)
+
+    few = 20
+    many = few + max(50, min(5000, round(3e6 / exposure)))
+    return 1000 * (seconds(many) - seconds(few)) / (many - few)
+
+
+def saved_delay(config, frame, exposure, timed=False, work=None):
+    """The delay from the saved formula. It times the camera if the exposure is long, or
+    if timed is set, which also checks that the camera still runs as it did. work is the
+    tracker's time for this beam, if it was measured."""
+    settings = formula_settings(config)
+    model = delay_model.load(settings)
+    if frame > min(model["sensor"]):
+        raise SystemExit(f"a {frame} px frame does not fit on this camera")
+    try:
+        delay = delay_model.predict(model, frame, exposure, work=work)
+    except ValueError:
+        return delay_model.predict(model, frame, exposure,
+                                   frame_time(frame, exposure, settings), work)
+    if timed:
+        for _ in range(3):    # the PC can stall for a moment
+            measured = frame_time(frame, exposure, settings)
+            if abs(measured / delay["frame_ms"] - 1) <= 0.05:
+                break
+        else:
+            raise SystemExit(f"the camera now takes {measured:.2f} ms per frame, not the "
+                             f"{delay['frame_ms']:.2f} ms of the saved delay. Measure it again")
+    return delay
+
+
+def use_saved_delay(path, frame=None, exposure=None):
+    """PROVISIONAL: give a calibrated profile another size or exposure, with its delay."""
+    config = json.loads(path.read_text(encoding="utf-8"))
+    camera, params = camera_device(config)["params"], fsp_device(config, path.name)
+    if "_calibration" not in params:
+        raise SystemExit(f"{path.name} has no measured gain yet. Calibrate it first")
+    frame, exposure = frame or camera["height"], exposure or camera["exposure"]
+    beam = max(camera.get("_beam_px", {}).values(), default=0)
+    if frame < beam:
+        raise SystemExit(f"the beam is {beam:.0f} px across, so it does not fit in {frame} px")
+    if frame < 1.3 * beam:
+        print(f"WARNING: the {beam:.0f} px beam has little room to move in {frame} px", flush=True)
+    if path.name == "run_1000hz_20pct.json" and exposure % 1000:
+        raise SystemExit("the 1000 Hz beam needs whole periods: 1000, 2000, ... us")
+    gain = delay_model.gain_for(camera["gain"], camera["exposure"], exposure)
+    if gain < 0:
+        raise SystemExit(f"at {exposure} us the beam would be too bright even at the lowest "
+                         "camera gain. Reduce the light and calibrate again")
+    if gain > 270:
+        raise SystemExit(f"at {exposure} us the beam would be too dim. Use more light and "
+                         "calibrate again")
+    delay = saved_delay(config, frame, exposure)
+    if delay["unsure"] > delay_model.SURE:
+        raise SystemExit(f"the delay is close to a jump at {frame} px and {exposure} us (it could "
+                         f"be {delay['unsure']:.2f} frames off). Choose another size or exposure")
+    for key, start, step in (("width", "start_x", 4), ("height", "start_y", 2)):
+        if isinstance(camera.get(start), int):    # steering centres it again when it starts
+            camera[start] = max(0, camera[start] + (camera[key] - frame) // 2 // step * step)
+    resize_frame(config, path.name, {"width": frame, "height": frame})
+    camera.update(exposure=exposure, gain=gain)
+    set_delay(params, [delay["x"], delay["y"]], 1000 / delay["frame_ms"])
+    params["_delay_calculated"] = calculated_note(frame, exposure)
+    write_config(path, config, "saved-delay")
+    print(f"[saved] {path.name}: {frame}x{frame} px, {exposure} us, camera gain {gain}, "
+          f"{1000 / delay['frame_ms']:.0f} Hz, PROVISIONAL delay x {delay['x']:.3f}, "
+          f"y {delay['y']:.3f} frames. The mirror's gain is still the measured one", flush=True)
+
+
+def calculated_note(frame, exposure):
+    return (f"PROVISIONAL: delay, fs and gap_trip were CALCULATED from delay_model.json on "
+            f"{time.strftime('%Y-%m-%d %H:%M')}, not measured, for {frame}x{frame} px at "
+            f"{exposure} us. A calibration that measures the delay replaces them.")
+
+
 def read_prbs_delay(pdf_path):
     dat_path = pdf_path.with_suffix(".dat")
     if not dat_path.is_file():
@@ -579,6 +815,23 @@ def fsp_device(config, name):
     return matches[0].setdefault("params", {})
 
 
+def set_delay(params, delays, fs_hz):
+    """Put the [x, y] delay in frames and the loop rate into fsp's parameters."""
+    for target, value in ((params, delays[0]), (params.setdefault("x", {}), None),
+                          (params.setdefault("y", {}), delays[1])):
+        for key in ("delay", "delay_frac", "delay_auto_bias", "delay_ident_ms"):
+            target.pop(key, None)
+        if value is None:
+            continue    # x uses the global delay
+        if value < 1:
+            raise SystemExit(f"a delay of {value:.3f} frames is not believable")
+        target["delay"] = int(value)
+        target["delay_frac"] = round(value - int(value), 6)
+    params["fs"] = round(fs_hz, 2)
+    params["gap_trip"] = round(1.5 / fs_hz, 6)    # one missed frame trips it
+    params.pop("_delay_calculated", None)
+
+
 def install_plant(config, name, source, gains, delays, fs_hz):
     """Put the measured numbers into one steering profile. Returns what changed.
 
@@ -601,18 +854,7 @@ def install_plant(config, name, source, gains, delays, fs_hz):
         changed.append("gain")
     if delays and same_timing and all(camera.get(key) == reference.get(key)
                                       for key in FRAME):
-        for target, value in ((params, delays[0]), (axes["x"], None),
-                              (axes["y"], delays[1])):
-            for key in ("delay", "delay_frac", "delay_auto_bias", "delay_ident_ms"):
-                target.pop(key, None)
-            if value is None:
-                continue    # x uses the global delay
-            if value < 1:
-                raise SystemExit(f"a delay of {value:.3f} frames is not believable")
-            target["delay"] = int(value)
-            target["delay_frac"] = round(value - int(value), 6)
-        params["fs"] = round(fs_hz, 2)
-        params["gap_trip"] = round(1.5 / fs_hz, 6)    # one missed frame trips it
+        set_delay(params, delays, fs_hz)
         changed.append("delay")
     if changed:
         parts = []
@@ -627,8 +869,9 @@ def install_plant(config, name, source, gains, delays, fs_hz):
     return changed
 
 
-def save_profiles(update, gain_paths, gains, delays, fs_hz, volts):
+def save_profiles(update, gain_paths, gains, delays, fs_hz, placement, calculated=False):
     """Save an accepted calibration. Every profile is checked before any is written."""
+    volts = placement["volts"]
     source = json.loads(root_path(update["source_config"]).read_text(encoding="utf-8"))
     main_path = root_path(update["config"])
     paths = [main_path]
@@ -642,9 +885,16 @@ def save_profiles(update, gain_paths, gains, delays, fs_hz, volts):
             resize_frame(config, path.name, {
                 key: camera_device(source)["params"][key] for key in FRAME})
             copy_settings(camera_device(source), camera_device(config))
+            if "half_size" in placement:
+                camera_device(config)["params"]["_beam_px"] = {
+                    axis: round(2 * half, 1) for axis, half in placement["half_size"].items()}
             if tracker_device(config)["uri"] == tracker_device(source)["uri"]:
                 copy_settings(tracker_device(source), tracker_device(config))
         changed = install_plant(config, path.name, source, gains, delays, fs_hz)
+        if calculated and "delay" in changed:
+            size = camera_device(source)["params"]
+            fsp_device(config, path.name)["_delay_calculated"] = calculated_note(
+                size["height"], size["exposure"])
         if gains:
             # The direction is physical: it is the same for every profile.
             before = list(dac_device(config, path.name).get("scale", [1, 1]))
@@ -701,6 +951,13 @@ def write_hardware_page(path, lines):
     page.savefig(path, format="pdf")
 
 
+def check_size(frame, exposure):
+    if frame is not None and (frame < 32 or frame % 8):
+        raise SystemExit("the frame size must be a multiple of 8, and at least 32")
+    if exposure is not None and exposure < 32:
+        raise SystemExit("the exposure must be at least 32 us")
+
+
 def main():
     host.STAGING.mkdir(parents=True, exist_ok=True)
     parser = argparse.ArgumentParser(
@@ -718,6 +975,14 @@ def main():
     parser.add_argument("--center", action="store_true",
                         help="search for the beam with the mirror and hold the voltage "
                              "that puts it on the camera, instead of starting at 0 V")
+    parser.add_argument("--delay-model", action="store_true",
+                        help="PROVISIONAL: also find the formula for the delay at any frame "
+                             "size and exposure, and save it")
+    parser.add_argument("--saved-delay", action="store_true",
+                        help="PROVISIONAL: use that formula instead of the delay tests")
+    parser.add_argument("--frame", type=int, help="PROVISIONAL: steer with this frame size")
+    parser.add_argument("--exposure", type=int,
+                        help="PROVISIONAL: steer with this exposure in microseconds")
     parser.add_argument("--stop-file", type=Path,
                         help="stop safely as soon as this file exists")
     parser.add_argument("--progress", action="store_true",
@@ -729,6 +994,17 @@ def main():
     manifest = load_manifest(manifest_path)
     opts.skip_gain = opts.skip_gain or bool(manifest.get("skip_gain", False))
     opts.skip_delay = opts.skip_delay or bool(manifest.get("skip_delay", False))
+    if opts.delay_model or opts.saved_delay:
+        if opts.skip_gain or opts.skip_delay or opts.com_only or not manifest.get("update_run") \
+                or opts.delay_model and opts.saved_delay:
+            raise SystemExit("--delay-model and --saved-delay need the full calibration, and "
+                             "only one of them can be used")
+    elif opts.frame or opts.exposure:
+        raise SystemExit("--frame and --exposure need --saved-delay or --delay-model")
+    check_size(opts.frame, opts.exposure)
+    if opts.saved_delay:    # before anything moves
+        delay_model.load(formula_settings(json.loads(root_path(
+            manifest["update_run"]["config"]).read_text(encoding="utf-8"))))
     anyloop = host.ANYLOOP
     anyloop_args = manifest.get("anyloop_args", [])
     output = root_path(manifest["output_file"])
@@ -748,6 +1024,10 @@ def main():
             flags.append("--skip-delay")
         if opts.center:
             flags.append("--center")
+        flags += [flag for flag, on in (("--delay-model", opts.delay_model),
+                                        ("--saved-delay", opts.saved_delay)) if on]
+        flags += [f"--{name}={getattr(opts, name)}" for name in ("frame", "exposure")
+                  if getattr(opts, name)]
         command = " ".join([
             "sudo", "chrt", "-f", "80", "taskset", "-c", "2",
             sys.executable, str(Path(__file__).resolve()),
@@ -938,6 +1218,22 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
               "calibrations were not run", flush=True)
         return 0
 
+    timed = opts.delay_model or opts.saved_delay    # the formula needs the tracker's time
+    works = {}
+    calculated = None    # the delay from the saved formula, or False if it is not sure
+
+    def calculate():
+        config = json.loads(survey_targets[0].read_text(encoding="utf-8"))
+        delay = saved_delay(config, placement["frame"], round(exposure), timed=True,
+                            work=statistics.mean(works.values()) if works else None)
+        if delay["unsure"] > delay_model.SURE:
+            print("[delay model] the delay is close to a jump at this size, so it is measured",
+                  flush=True)
+            return False
+        print(f"[delay model] PROVISIONAL, calculated: x {delay['x']:.3f}, y {delay['y']:.3f} "
+              f"frames at {1000 / delay['frame_ms']:.0f} Hz", flush=True)
+        return delay
+
     inputs = []
     run_results = {}
     selected_runs = []
@@ -955,9 +1251,16 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
             continue
         selected_runs.append(run)
     rates = []
+    share = 35 if opts.delay_model else 70    # of the progress bar
     tests_done, tests = 0, sum(len(run.get("prbs_amplitudes") or [None])
                                for run in selected_runs)
     for run_index, run in enumerate(selected_runs):
+        if opts.saved_delay and run["name"] in delay_names and not opts.dry_run:
+            if calculated is None:
+                calculated = calculate()    # a gain test has measured the tracker by now
+            if calculated:
+                tests_done += len(run["prbs_amplitudes"])
+                continue
         if roi.get("before_each_run", False) or (
                 run_index in refresh_before_runs and run_index != 0):
             refresh_roi(f"before run {run_index + 1}: {run['name']}")
@@ -971,11 +1274,7 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
         if amplitudes:
             variants = []
             for amplitude in amplitudes:
-                tag = f"{abs(amplitude):g}".replace(".", "p")
-                if amplitude < 0:
-                    tag = "m" + tag
-                variant_pdf = pdf.with_name(f"{pdf.stem}_a{tag}{pdf.suffix}")
-                variants.append((amplitude, variant_pdf))
+                variants.append((amplitude, variant_pdf(pdf, amplitude)))
         delays = []
         try:
             for variant_index, (amplitude, run_pdf) in enumerate(variants):
@@ -985,7 +1284,7 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
                         not roi.get("before_each_run", False)
                         or variant_index > 0):
                     refresh_roi(f"before {label}")
-                runner.step(20 + 70 * tests_done // tests, f"Measuring: {label}")
+                runner.step(20 + share * tests_done // tests, f"Measuring: {label}")
                 tests_done += 1
                 # Build amplitude variants only after the ROI refresh, so the
                 # temporary config includes the newly written crop instead of
@@ -999,24 +1298,13 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
                 inputs.append(run_pdf)
                 if opts.dry_run:
                     continue
-                # anyloop writes the report only if the result passes its own
-                # quality checks. A vibrating beam can spoil one delay test, so
-                # repeat it with a stronger signal before giving up.
-                for strength in ((1, 1.5, 2) if amplitude is not None else (1,)):
-                    if strength > 1:
-                        print(f"[{label}] the result was not clear enough; repeating "
-                              f"at {strength * amplitude:g} V", flush=True)
-                        run_config = test_variant(config, run_pdf, strength * amplitude)
-                        temporary_configs.append(run_config)
-                        command = [*command[:-1], str(run_config)]
-                    before = (run_pdf.stat().st_mtime_ns if run_pdf.exists() else None)
-                    runner.anyloop(command)
-                    if run_pdf.is_file() and run_pdf.stat().st_mtime_ns != before:
-                        break
-                else:
+                work = run_test(runner, command, config, run_pdf, amplitude, label,
+                                temporary_configs, timed)
+                if not work:
                     raise SystemExit(
                         f"{label}: no clear result, so nothing was saved. The beam may "
                         "vibrate, flicker or be too dim; the lines above say why")
+                works[run["name"]] = work
                 if amplitudes:
                     delay, rate = read_prbs_delay(run_pdf)
                     delays.append((amplitude, delay))
@@ -1049,19 +1337,42 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
         gains = delays = None
         if not opts.skip_gain:
             gains = [run_results[update[key]] for key in ("x_gain_run", "y_gain_run")]
-        if not opts.skip_delay:
+        if calculated:
+            delays = [calculated["x"], calculated["y"]]
+        elif not opts.skip_delay:
             delays = [run_results[update[key]] for key in ("x_delay_run", "y_delay_run")]
-        fs_hz = statistics.median(rates) if rates else None
+        fs_hz = (1000 / calculated["frame_ms"] if calculated
+                 else statistics.median(rates) if rates else None)
         if rates and max(rates) - min(rates) > 0.03 * fs_hz:
             raise SystemExit(
                 f"the loop rate changed during the tests ({min(rates):.0f} to "
                 f"{max(rates):.0f} Hz), so the delay cannot be trusted")
         runner.check()
-        runner.step(93, "Saving the results")
+        runner.step(56 if opts.delay_model else 93, "Saving the results")
         configs = {run["name"]: root_path(run["config"]) for run in manifest["runs"]}
         save_profiles(update, [configs[update[key]] for key in ("x_gain_run", "y_gain_run")],
-                      gains, delays, fs_hz, placement["volts"])
-
+                      gains, delays, fs_hz, placement, bool(calculated))
+        # The calibration is saved, so nothing that happens from here may undo it.
+        try:
+            if opts.delay_model:
+                by_name = {run["name"]: run for run in manifest["runs"]}
+                measure_delay_model(
+                    runner, [str(anyloop), *anyloop_args], root_path(roi["script"]),
+                    {axis: by_name[update[f"{axis}_delay_run"]] for axis in ("x", "y")},
+                    placement, [{"axis": axis, "frame": placement["frame"], "wait_ms": 0.0,
+                                 "work_ms": works[update[f"{axis}_delay_run"]], "frame_ms": 1000 / fs_hz, "delay": delay}
+                                for axis, delay in zip(("x", "y"), delays)])
+        except SystemExit as stop:
+            reason = "it was stopped" if isinstance(stop, Stopped) else stop
+            print(f"[delay model] NOT saved: {reason}. The calibration itself is saved.",
+                  flush=True)
+        else:
+            if opts.frame or opts.exposure:
+                try:
+                    use_saved_delay(root_path(update["config"]), opts.frame, opts.exposure)
+                except SystemExit as stop:
+                    print(f"[size] NOT changed: {stop}. The calibration itself is saved, at "
+                          f"{placement['frame']}x{placement['frame']} px", flush=True)
     if not inputs:
         print("[combine] no actuator reports requested", flush=True)
         return 0

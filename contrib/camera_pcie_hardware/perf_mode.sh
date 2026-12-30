@@ -10,7 +10,10 @@
 #
 # What --on does (all runtime sysfs, reversible, NOT persistent across reboot):
 #   1. CPU governor -> performance on every core (no freq-ramp latency)
-#   2. disable CPU idle C-states with >15 us exit latency (keep POLL/C1/C1E)
+#   2. disable every CPU sleep state (only POLL stays), so no core ever has to
+#      wake up. Measured 2026-12-30: 99% of real-time wakeups within 1.7-3.3 us,
+#      against 9.8 us with C1/C1E left on. The worst case stays about 20 us. The
+#      CPU uses more power and runs warmer until --off.
 #   3. park EVERY movable device IRQ off the loop core + its sibling, then pin
 #      the xhci USB IRQ(s) specifically to CPU $IRQ_CPU. Added 2026-08-14: the
 #      parport DAC write is ~52 bit-banged MMIO stores held inline on the loop
@@ -20,6 +23,12 @@
 #   4. OFFLINE the loop core's hyperthread SIBLING so nothing contends for the
 #      shared execution units mid-measurement (the runtime equivalent of
 #      isolating the physical core; taskset+chrt alone leave the sibling live)
+#   5. close any running `watch sensors`. On this Dell every fan/temperature
+#      read is a firmware call (SMI) that freezes ALL cores for 0.3-0.6 ms, 9 in
+#      a row per refresh, and nothing in Linux can block it. Measured
+#      2026-12-30: closing it cut the worst parallel-port polling gap from 504
+#      to 28 us. `watch sensors coretemp-isa-0000` reads only the CPU's own
+#      sensor, so it is left open.
 #
 # NOTE the parallel card itself has no IRQ to pin: anyloop unbinds parport_pc
 # and bit-bangs the BAR directly, keeping port interrupts masked, so its PCI
@@ -27,7 +36,7 @@
 # "giving the parport its own core" means making the LOOP core exclusive, which
 # is what steps 3 and 4 do.
 # --off restores this box's defaults: powersave, all C-states, IRQ on all CPUs,
-# sibling back online.
+# sibling back online. It does not reopen `watch sensors`.
 #
 # NOT settable at runtime (boot-time kernel cmdline only) -- see --grub-hint:
 #   isolcpus / nohz_full / rcu_nocbs take the periodic scheduler tick, RCU
@@ -111,12 +120,15 @@ irq_isolate_mask() {
 # that is expected and not an error, so failures are counted, not fatal.
 isolate_irqs() {
 	local mask=$1 irq old moved=0 pinned=0
-	: | sudo tee "$IRQ_STATE_FILE" >/dev/null
+	# Keep what an earlier --on recorded: by now those IRQs are already parked,
+	# so recording them again would make --off "restore" the parked setting.
+	sudo touch "$IRQ_STATE_FILE"
 	for irq in /proc/irq/[0-9]*; do
 		[ -f "$irq/smp_affinity" ] || continue
 		old=$(cat "$irq/smp_affinity" 2>/dev/null) || continue
 		if echo "$mask" | sudo tee "$irq/smp_affinity" >/dev/null 2>&1; then
-			echo "${irq##*/} $old" | sudo tee -a "$IRQ_STATE_FILE" >/dev/null
+			grep -q "^${irq##*/} " "$IRQ_STATE_FILE" ||
+				echo "${irq##*/} $old" | sudo tee -a "$IRQ_STATE_FILE" >/dev/null
 			moved=$((moved + 1))
 		else
 			pinned=$((pinned + 1))
@@ -153,6 +165,29 @@ irqs_on_loop_core() {
 	echo "$n"
 }
 
+# PIDs of every `watch ... sensors ...` that reads the Dell firmware sensors.
+sensor_watches() {
+	local p cmd
+	for p in $(pgrep -x watch || true); do
+		cmd=$(tr '\0' ' ' 2>/dev/null < "/proc/$p/cmdline") || continue
+		[[ $cmd =~ (^|[^[:alnum:]_-])sensors([^[:alnum:]_-]|$) ]] || continue
+		[[ $cmd == *coretemp* ]] && continue
+		echo "$p"
+	done
+	return 0
+}
+
+close_sensor_watches() {
+	local p
+	for p in $(sensor_watches); do
+		if sudo kill "$p" 2>/dev/null; then
+			echo "closed 'watch sensors' (pid $p): its firmware calls freeze every core"
+		else
+			echo "warning: could not close 'watch sensors' (pid $p)" >&2
+		fi
+	done
+}
+
 set_governor() {
 	# skip offline CPUs: their scaling_governor node is present but EBUSY, which
 	# would abort under set -e (matters when a sibling is offlined by --on)
@@ -179,6 +214,7 @@ status() {
 		echo -n " cpu$s=$(cat /sys/devices/system/cpu/cpu$s/online 2>/dev/null || echo '?')"
 	done
 	echo " (0 = offlined, good)"
+	echo "watch sensors: $(sensor_watches | wc -l) running (0 = good)"
 	echo -n "boot isolation:  isolcpus/nohz_full/rcu_nocbs "
 	if grep -qE 'isolcpus|nohz_full|rcu_nocbs' /proc/cmdline; then
 		echo "PRESENT"
@@ -188,12 +224,12 @@ status() {
 }
 
 on() {
+	close_sensor_watches
 	set_governor performance
-	# disable any idle state whose exit latency is > 15 us (drops C3..C10,
-	# keeps POLL/C1/C1E at <=10 us)
+	# disable every idle state that takes time to leave: all but POLL
 	for s in /sys/devices/system/cpu/cpu*/cpuidle/state*/; do
 		lat=$(cat "$s/latency" 2>/dev/null || echo 0)
-		if [ "$lat" -gt 15 ]; then echo 1 | sudo tee "$s/disable" >/dev/null; fi
+		if [ "$lat" -gt 0 ]; then echo 1 | sudo tee "$s/disable" >/dev/null; fi
 	done
 	# Park EVERY movable IRQ off the loop's physical core first, then put the
 	# xhci one specifically on IRQ_CPU. Order matters: the blanket pass would
@@ -269,7 +305,7 @@ case "${1:-}" in
 	--status)    status ;;
 	--grub-hint) grub_hint ;;
 	*)
-		sed -n '3,40p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '3,58p' "$0" | sed 's/^# \{0,1\}//'
 		exit 1
 		;;
 esac

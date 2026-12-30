@@ -48,6 +48,8 @@ struct plant {
 	double gain;
 	unsigned delay;		// whole frames of pure transport delay
 	double pole;		// one-pole lag, 0 = the plant is instant
+	double blend;		// part of the response that comes a frame later
+	double before;
 	double noise;
 	int dead;		// plant does not respond at all
 	double hist[MAXDELAY];
@@ -70,7 +72,8 @@ static double plant_step(struct plant *p, double u)
 	p->n++;
 	if (p->dead) old = 0.0;
 	p->y = p->pole * p->y + (1.0 - p->pole) * p->gain * old;
-	double out = p->y;
+	double out = (1.0 - p->blend) * p->y + p->blend * p->before;
+	p->before = p->y;
 	if (p->noise > 0.0) {
 		// two draws, so the noise is not flat-spectrum trivial
 		p->seed = p->seed * 1103515245u + 12345u;
@@ -265,6 +268,35 @@ static void test_phase_slope_agrees(void)
 	CHECK(fabs(frames - d->lag_peak) < 2.0,
 		"phase-slope %g and peak %g disagree", frames, d->lag_peak);
 	unmake(&dev);
+}
+
+/** A delay between two whole frames must not be pulled to the nearer one. That
+ * happened when the band reached towards half the frame rate, which is where
+ * phase_f_hi is here and where 200 Hz is on a slow camera. */
+static void test_slow_loop_fraction(void)
+{
+	current_test = "slow_loop_fraction";
+	for (int i = 0; i < 4; i++) {
+		double blend = (double[]){0.0, 0.3, 0.5, 0.7}[i];
+		struct aylp_device dev;
+		CHECK(!make(&dev, "{\"index_cmd\":0,\"index_err\":0,"
+			"\"out_size\":2,\"amplitude\":0.05,\"order\":7,"
+			"\"chip_frames\":1,\"n_bursts\":16,"
+			"\"quiet_frames\":96,\"warmup\":0.02,\"max_lag\":32,"
+			"\"neg_lags\":16,\"phase_f_lo\":100,"
+			"\"phase_f_hi\":100000,\"output_file\":\"\"}"),
+			"init failed");
+		struct plant p = { .gain = i % 2 ? -4.0 : 4.0, .delay = 3,
+			.blend = blend, .noise = 0.005, .seed = 7 };
+		run(&dev, &p, 100000);
+		struct aylp_prbs_test_data *d = dev.device_data;
+		CHECK(d->have_result, "no result produced");
+		double frames = d->tau_phase_ms * d->fs / 1e3;
+		CHECK(fabs(frames - 4.0 - blend) < 0.04,
+			"%g frames over %zu bins, want %g", frames, d->phase_n,
+			4.0 + blend);
+		unmake(&dev);
+	}
 }
 
 /** One axis of this rig inverts optically, so the plant's gain is negative.
@@ -570,6 +602,7 @@ int main(void)
 	test_pure_delay_is_exact();
 	test_no_acausal_response();
 	test_phase_slope_agrees();
+	test_slow_loop_fraction();
 	test_negative_gain();
 	test_survives_noise();
 	test_dead_plant_is_reported();

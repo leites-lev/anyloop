@@ -110,6 +110,37 @@ steering then starts at the smallest voltage that brings the whole beam onto the
 camera. Without it steering starts at 0 V, and the loop itself corrects a small
 offset.
 
+**Provisional: a saved delay for any frame size and exposure.** The delay depends on
+both, so changing either normally means measuring it again. This also finds the
+formula behind it, in about 15 more minutes, and saves it to `delay_model.json` (git
+ignores it):
+
+```sh
+bash calibrate.sh dc --delay-model
+```
+
+After that, a calibration can use it instead of the delay tests, for the frame size
+that it picks or for the one you give. Any beam can use it, as long as the camera, DAC
+and mirror stay the same:
+
+```sh
+bash calibrate.sh dc --saved-delay
+bash calibrate.sh dc --saved-delay --frame 96 --exposure 100
+```
+
+or you can change only the size or exposure of a beam that is already calibrated.
+Nothing moves:
+
+```sh
+bash calibrate.sh dc --change --frame 96
+```
+
+The setup wizard has the same choices; `bash calibrate.sh --window` opens it on that
+page. The frame must still hold the beam. A new voltage only shows in the next whole
+frame, so the delay moves in steps: next to a step it is measured instead, or the
+change is refused. This has only been tried on a simulated bench, so compare it with a
+measured delay before relying on it. `delay_model.py` explains the formula.
+
 `fsp` can also estimate the delay itself (`"auto"`), but that has not been
 validated on the bench and is off in every profile.
 

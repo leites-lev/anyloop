@@ -40,3 +40,4 @@ __pycache__/
 /dac.json.bak
 /pcie.json
 /camera.json
+/delay_model.json

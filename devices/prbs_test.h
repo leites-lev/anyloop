@@ -29,6 +29,7 @@ struct aylp_prbs_test_data {
 	double onset_frac;	// fraction of the peak that counts as onset
 	double phase_f_lo;	// band for the cross-spectrum phase-slope fit
 	double phase_f_hi;
+	double phase_f_top;	// where the fit really stopped: see pt_phase_slope
 	double phase_notch_hz;	// optional periodic-light fundamental to exclude
 	double phase_notch_width_hz;
 	bool use_correlation_delay;

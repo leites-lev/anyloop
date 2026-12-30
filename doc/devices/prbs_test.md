@@ -49,7 +49,9 @@ rather than disagreement:
   within 0.003 frames for delays of 2–6 frames. Against a real plant it is the
   delay plus the actuator's rise.
 - **phase slope** — the group delay from a magnitude-weighted straight-line fit
-  to the phase of the cross-spectrum over `[phase_f_lo, phase_f_hi]`. Also
+  to the phase of the cross-spectrum over `[phase_f_lo, phase_f_hi]`, but never
+  above a sixth of the frame rate, where the fit misreads a delay that is not a
+  whole number of frames. Also
   exact against a pure delay (within 0.0005 frames). This is the same
   estimator, over the same band, that `bode_plot` fits, so it is the number to
   compare against a sweep and the one to hand to `fsp`.
